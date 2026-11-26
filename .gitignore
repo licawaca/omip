@@ -1,0 +1,91 @@
+# ── Python ──────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build*/**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── 虚拟环境 ────────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── 打包产物 / 依赖 ─────────────────────────────────────────────────
+dist/
+dist_installer/
+build/_vendor/
+build/_dev_assets/
+build/_installer_stage/
+build/_launcher_test/
+build/MIDI_AI_Studio/
+build/*.log
+build/_*.*
+*.spec.bak
+
+# ── 随包二进制（首次使用自行放置或加入 PATH）────────────────────────
+bin/uv.exe
+
+# ── 开发日志 / 交接文档（内部资料，不进 Git）────────────────────────
+交接文档*.md
+/技术选型报告.md
+docs/_internal/
+_build*.log
+_alltests*.txt
+
+# ── 应用运行数据（输出 / 缓存 / 任务 / 配置）────────────────────────
+.user_data/
+.cache/
+output/
+tasks/
+.mt3_checkpoints/
+configs/local/
+
+# ── 研究 / 备份 / 临时脚本 ──────────────────────────────────────────
+_research/
+_backup*/
+_*.tmp
+
+# ── 临时日志与探针输出（项目根与工具目录）───────────────────────────
+/_*.txt
+/_*.log
+/_*.err
+/_*.out
+/_*.py
+/_*.png
+tools/_*.py
+
+# ── 大模型权重（一律不进 Git，由程序按需下载）──────────────────────
+*.pt
+*.pth
+*.onnx
+*.th
+*.ckpt
+*.safetensors
+*.sf2
+TimGM6mb.sf2
+
+# MuseScore_General.sf3 是运行必需的内嵌音色（非模型权重），随仓库提供
+!src/midi_ai/resources/fonts/MuseScore_General.sf3
+
+# ── 二进制运行时（体积大，首次使用自行放置或加入 PATH）──────────────
+tools/ffmpeg/
+
+# ── 媒体 / 工程产物 ─────────────────────────────────────────────────
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.mid
+*.midi
+
+# ── 系统文件 ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini

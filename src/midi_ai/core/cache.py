@@ -1,0 +1,241 @@
+"""缓存统计与安全清理（P0-7）。
+
+只清理白名单内的可再生缓存；用户原始音频、导出的 MIDI、SoundFont、
+模型权重与正在使用的文件一律不动。
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import time
+from dataclasses import dataclass, field
+
+from ..config import CACHE_DIR, LOG_DIR, OUTPUT_DIR
+from ..logging_setup import get_logger
+from .in_use import is_registered, snapshot as _in_use_snapshot
+
+log = get_logger("cache")
+
+
+@dataclass(frozen=True)
+class CacheCategory:
+    key: str
+    label: str
+    base: str  # "cache" | "logs" | "output"
+    patterns: tuple[str, ...]
+    description: str = ""
+
+
+CATEGORIES: tuple[CacheCategory, ...] = (
+    CacheCategory(
+        "decode", "音频解码缓存", "cache",
+        ("**/*.wav", "**/*.f32", "**/*.f32.tmp"),
+        "解码后的 PCM 临时文件，可重新解码",
+    ),
+    CacheCategory(
+        "separation", "音轨分离缓存", "output",
+        ("stems/**/*",),
+        "分离出的分轨 WAV，可重新分离",
+    ),
+    CacheCategory(
+        "transcription", "转写中间结果", "output",
+        ("**/*_raw.mid",),
+        "模型原始输出 MIDI，可重新转写",
+    ),
+    CacheCategory(
+        "render", "MIDI 试听 WAV", "output",
+        ("**/*_preview*.wav", "**/*.f32.tmp", "**/*.wav.tmp"),
+        "MIDI 软件合成试听音频，可重新渲染",
+    ),
+    CacheCategory(
+        "logs", "日志文件", "logs",
+        ("*.log*",),
+        "历史日志（当天正在写入的日志会跳过）",
+    ),
+)
+
+
+@dataclass
+class CategoryStat:
+    key: str
+    label: str
+    size: int = 0
+    count: int = 0
+
+
+@dataclass
+class CacheReport:
+    categories: dict[str, CategoryStat] = field(default_factory=dict)
+    items: list[tuple[str, pathlib.Path, int]] = field(default_factory=list)
+
+    @property
+    def total_size(self) -> int:
+        return sum(stat.size for stat in self.categories.values())
+
+    @property
+    def total_count(self) -> int:
+        return sum(stat.count for stat in self.categories.values())
+
+    @property
+    def cleanable_size(self) -> int:
+        return self.total_size
+
+    def category(self, key: str) -> CategoryStat:
+        return self.categories.get(key, CategoryStat(key, key))
+
+
+@dataclass
+class CleanReport:
+    removed_bytes: int = 0
+    removed_count: int = 0
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
+    by_category: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed
+
+
+def format_size(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{value:.1f} TB"
+
+
+def _base_dirs(output_dir: str | pathlib.Path | None = None) -> dict[str, pathlib.Path]:
+    out = pathlib.Path(output_dir) if output_dir else pathlib.Path(OUTPUT_DIR)
+    return {
+        "cache": pathlib.Path(CACHE_DIR),
+        "logs": pathlib.Path(LOG_DIR),
+        "output": out,
+    }
+
+
+def scan_cache(output_dir: str | pathlib.Path | None = None) -> CacheReport:
+    """扫描白名单缓存，返回分类统计与文件清单（不删除任何东西）。"""
+    bases = _base_dirs(output_dir)
+    report = CacheReport()
+    for category in CATEGORIES:
+        stat = CategoryStat(category.key, category.label)
+        base = bases.get(category.base)
+        if base is None or not base.exists():
+            report.categories[category.key] = stat
+            continue
+        seen: set[pathlib.Path] = set()
+        for pattern in category.patterns:
+            try:
+                matches = base.glob(pattern)
+            except (OSError, ValueError):
+                continue
+            for path in matches:
+                try:
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                stat.size += size
+                stat.count += 1
+                report.items.append((category.key, path, size))
+        report.categories[category.key] = stat
+    return report
+
+
+def _is_in_use(path: pathlib.Path) -> bool:
+    """尝试以读写方式打开，失败视为正在被占用。"""
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        return True
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return False
+
+
+def clean_cache(
+    output_dir: str | pathlib.Path | None = None,
+    categories: list[str] | None = None,
+    protected_paths: list[str | pathlib.Path] | None = None,
+    min_age_seconds: float = 60.0,
+) -> CleanReport:
+    """按白名单清理缓存。
+
+    ``protected_paths`` 中的文件（正在播放/当前结果）会被跳过；
+    最近 ``min_age_seconds`` 内修改的文件也跳过，避免误删正在写入的缓存。
+    """
+    report = CleanReport()
+    wanted = set(categories) if categories else None
+    protected = {
+        os.path.normcase(os.path.normpath(str(pathlib.Path(p).resolve())))
+        for p in (protected_paths or [])
+        if p
+    }
+    now = time.time()
+
+    for key, path, _size in scan_cache(output_dir).items:
+        if wanted is not None and key not in wanted:
+            continue
+        try:
+            resolved = os.path.normcase(os.path.normpath(str(path.resolve())))
+        except OSError:
+            resolved = os.path.normcase(os.path.normpath(str(path)))
+        if resolved in protected or is_registered(path):
+            report.skipped.append((str(path), "正在使用（in_use 登记）"))
+            continue
+        try:
+            if now - path.stat().st_mtime < min_age_seconds:
+                report.skipped.append((str(path), "最近修改"))
+                continue
+            if _is_in_use(path):
+                report.skipped.append((str(path), "文件被占用"))
+                continue
+            size = path.stat().st_size
+            path.unlink()
+        except OSError as exc:
+            report.failed.append((str(path), f"{type(exc).__name__}: {exc}"))
+            continue
+        report.removed_bytes += size
+        report.removed_count += 1
+        report.by_category[key] = report.by_category.get(key, 0) + size
+
+    # 清理后顺手移除空目录（仅限白名单目录内）
+    _prune_empty_dirs(output_dir)
+    log.info(
+        "缓存清理完成：删除 %d 个文件，释放 %s，失败 %d，跳过 %d（当前 in_use 登记 %d 项）",
+        report.removed_count, format_size(report.removed_bytes), len(report.failed),
+        len(report.skipped), len(_in_use_snapshot()),
+    )
+    return report
+
+
+def _prune_empty_dirs(output_dir: str | pathlib.Path | None = None) -> None:
+    bases = _base_dirs(output_dir)
+    for base in (bases["output"] / "stems", bases["cache"], bases["logs"]):
+        if not base.exists():
+            continue
+        for dirpath in sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            if dirpath.is_dir() and not any(dirpath.iterdir()):
+                try:
+                    dirpath.rmdir()
+                except OSError:
+                    pass
+
+
+def cache_summary(output_dir: str | pathlib.Path | None = None) -> str:
+    report = scan_cache(output_dir)
+    parts = [f"{stat.label} {format_size(stat.size)}" for stat in report.categories.values()]
+    return "；".join(parts) if parts else "无缓存"

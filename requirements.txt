@@ -1,0 +1,47 @@
+# MIDI AI Studio —— Python 依赖
+#
+# 推荐通过安装包自带的 bootstrap\setup.ps1 按显卡档位自动安装；
+# 手动开发安装（建议 Python 3.12，虚拟环境）：
+#     python -m venv .venv
+#     .venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+# 说明：
+# - torch / torchaudio 按硬件档位选择：
+#     RTX 50 系：cu128（torch==2.7.1+cu128）
+#     GTX 10/16、RTX 20~40 系：cu124（torch==2.6.0+cu124）
+#     无 NVIDIA 独显：纯 CPU wheel
+# - transkun 建议以 --no-deps 安装并配合下方子依赖，
+#   详见 bootstrap\check_env.py 与 bootstrap\setup.ps1。
+# - ffmpeg 是外部程序，不通过 pip 安装：Windows 将 ffmpeg.exe 加入系统 PATH，
+#   或放于仓库 tools\ffmpeg\ 供本地开发使用。
+
+# ── GUI ──────────────────────────────────────────────────────────────
+PySide6-Essentials>=6.6
+PySide6-Addons>=6.6
+shiboken6>=6.6
+pillow>=10.0
+
+# ── 音频 I/O 与 DSP ──────────────────────────────────────────────────
+soundfile>=0.12
+soxr>=1.0
+librosa>=0.10
+scipy>=1.10
+numpy>=1.26
+pydub>=0.25
+
+# ── MIDI ─────────────────────────────────────────────────────────────
+mido>=1.2
+pretty_midi>=0.2.10
+tinysoundfont>=0.3.0
+
+# ── 转写 / 分离模型及运行时子依赖 ────────────────────────────────────
+torch==2.7.1+cu128
+torchaudio==2.7.1+cu128
+setuptools==80.9.0
+transkun==2.0.1
+demucs>=4.0
+moduleconf
+mir-eval>=0.6
+pyyaml>=5.1
+tqdm>=4.60
+safetensors>=0.4

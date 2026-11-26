@@ -1,0 +1,232 @@
+#!/usr/bin/env python
+"""MIDI AI Studio 依赖自检引擎。
+
+用法::
+
+    python bootstrap\\check_env.py            # 人类可读报告
+    python bootstrap\\check_env.py --json     # 机器可读 JSON（供 setup.ps1 / 启动器增量补装）
+    python bootstrap\\check_env.py --quiet    # 只返回退出码，不打印报告
+
+退出码：``0`` 全部齐全；``1`` 有缺失 / 版本不符；``2`` 自身用法错误。
+
+设计约定：
+
+- 以**当前解释器**（``sys.executable``）的 ``importlib.metadata`` 为准，
+  启动器用 ``.venv\\Scripts\\python.exe`` 调用本脚本，因此检查的就是
+  随包虚拟环境，而不是开发机全局 Python。
+- ``onnxruntime`` 允许由发行版 ``onnxruntime-gpu`` 提供（CUDA 版包名不同、
+  导入名相同）。
+- ``ffmpeg`` 只做提示标记（``warnings``），不参与退出码：缺少时仍可启动，
+  仅部分音频格式解码受限。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+from importlib import metadata as importlib_metadata
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parent
+VENV_DIR = ROOT / ".venv"
+VENV_PYTHON = VENV_DIR / "Scripts" / "python.exe"
+
+#: 发行版名 -> (版本约束, 说明)。约束支持 ``==`` / ``>=`` / ``*``。
+REQUIRED: dict[str, tuple[str, str]] = {
+    "torch": ("*", "深度学习框架（按显卡档位选择 cu128 / cu124 / cpu 构建）"),
+    "torchaudio": ("*", "音频读取、重采样与 Mel 频谱"),
+    "PySide6-Essentials": (">=6.6", "Qt 界面核心"),
+    "PySide6-Addons": (">=6.6", "Qt 多媒体等扩展模块"),
+    "shiboken6": (">=6.6", "Qt 绑定运行时"),
+    "setuptools": ("==80.9.0", "固定构建工具版本，避免旧版打包缺文件"),
+    "transkun": ("==2.0.1", "钢琴转写主力模型 Transkun 2.0"),
+    "safetensors": (">=0.4", "Aria-AMT 钢琴旗舰权重加载"),
+    # transkun 以 --no-deps 安装，其真实导入链需要的子依赖在此单独锁定。
+    "moduleconf": ("*", "Transkun 模型配置解析"),
+    "mir-eval": (">=0.6", "Transkun Evaluation 导入依赖"),
+    "pydub": ("*", "Transkun 音频读取（readAudio）"),
+    "pyyaml": (">=5.1", "Demucs 分离模型配置解析"),
+    "tqdm": (">=4.60", "转写与分离进度条"),
+    "demucs": (">=4.0", "音源分离 htdemucs / htdemucs_6s"),
+    "mido": (">=1.2", "MIDI 读写"),
+    "pretty_midi": ("*", "MIDI 时间 / 音符处理"),
+    "tinysoundfont": (">=0.3.0", "SF3 软波表回放"),
+    "scipy": (">=1.10", "信号处理"),
+    "librosa": (">=0.10", "音频分析与静音检测"),
+    "soundfile": (">=0.12", "WAV 读写"),
+    "soxr": (">=1.0", "高质量音频重采样"),
+}
+
+#: 允许互为等价提供者的发行版名（首个命中即视为已安装）。
+PROVIDERS: dict[str, tuple[str, ...]] = {}
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).strip().lower()
+
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    parts = [int(p) for p in re.findall(r"\d+", text)[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _parse_constraint(spec: str) -> tuple[str, str]:
+    spec = (spec or "*").strip()
+    if spec in ("", "*"):
+        return ("*", "")
+    match = re.match(r"^(==|>=|<=|>|<)\s*(.+)$", spec)
+    if not match:
+        return ("*", "")
+    return (match.group(1), match.group(2).strip())
+
+
+def _satisfies(installed: str, spec: str) -> bool:
+    op, want = _parse_constraint(spec)
+    if op == "*":
+        return True
+    have = _version_tuple(installed)
+    target = _version_tuple(want)
+    if op == "==":
+        return have[: len(target)] == target
+    if op == ">=":
+        return have >= target
+    if op == ">":
+        return have > target
+    if op == "<=":
+        return have <= target
+    if op == "<":
+        return have < target
+    return True
+
+
+def _distribution_version(dist_name: str) -> str | None:
+    """按规范化名查询发行版版本，未安装返回 ``None``。"""
+    try:
+        return importlib_metadata.version(dist_name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 - 损坏的元数据当作未安装
+        return None
+
+
+def _resolve_distribution(dist_name: str) -> tuple[str | None, str | None]:
+    """返回 ``(实际命中的发行版名, 版本)``。"""
+    for candidate in PROVIDERS.get(_norm(dist_name), (dist_name,)):
+        version = _distribution_version(candidate)
+        if version:
+            return (candidate, version)
+    return (None, None)
+
+
+def find_ffmpeg() -> str | None:
+    """查找 ffmpeg：先 PATH，再随包 ``tools\\ffmpeg\\ffmpeg.exe``。"""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    bundled = ROOT / "tools" / "ffmpeg" / "ffmpeg.exe"
+    if bundled.is_file():
+        return str(bundled)
+    return None
+
+
+def inspect(verbose: bool = True) -> dict:
+    """执行检查并返回结构化结果。"""
+    problems: list[dict] = []
+    installed: list[dict] = []
+
+    for dist_name, (constraint, desc) in REQUIRED.items():
+        real_name, version = _resolve_distribution(dist_name)
+        if real_name is None:
+            problems.append({
+                "name": dist_name,
+                "constraint": constraint,
+                "installed": None,
+                "provider": None,
+                "reason": "missing",
+                "detail": f"未安装（需要 {constraint or '任意版本'}）：{desc}",
+            })
+            continue
+        item = {
+            "name": dist_name,
+            "constraint": constraint,
+            "installed": version,
+            "provider": real_name,
+        }
+        if not _satisfies(version, constraint):
+            item["reason"] = "version_mismatch"
+            item["detail"] = (
+                f"版本不符（需要 {constraint}，当前 {version}）：{desc}")
+            problems.append(item)
+        else:
+            installed.append(item)
+
+    warnings: list[dict] = []
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        warnings.append({
+            "name": "ffmpeg",
+            "detail": "系统 PATH 与随包 tools/ffmpeg 均未找到 ffmpeg；"
+                      "不阻断启动，但部分音频格式解码会受限。",
+        })
+
+    result = {
+        "ok": not problems,
+        "python": sys.executable,
+        "python_version": sys.version.split()[0],
+        "venv": str(VENV_DIR),
+        "venv_python_exists": VENV_PYTHON.is_file(),
+        "installed_count": len(installed),
+        "problems": problems,
+        "warnings": warnings,
+        "ffmpeg": ffmpeg,
+    }
+    return result
+
+
+def render_human(result: dict) -> str:
+    lines = [
+        "omip 依赖自检",
+        f"Python: {result['python']} ({result['python_version']})",
+        f"虚拟环境: {result['venv']}",
+    ]
+    if result["problems"]:
+        lines.append(f"缺失 / 版本不符 {len(result['problems'])} 项：")
+        for item in result["problems"]:
+            lines.append(f"  - {item['name']}: {item['detail']}")
+    else:
+        lines.append(f"依赖齐全：已安装并满足版本约束 {result['installed_count']} 项。")
+    for warn in result["warnings"]:
+        lines.append(f"提示: {warn['name']} - {warn['detail']}")
+    lines.append(
+        "结果：通过（退出码 0）" if result["ok"]
+        else f"结果：缺少 {len(result['problems'])} 项依赖（退出码 1）")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="MIDI AI Studio 运行环境依赖自检（支持增量补装清单输出）")
+    parser.add_argument("--json", action="store_true",
+                        help="输出 JSON 结构化结果")
+    parser.add_argument("--quiet", action="store_true",
+                        help="静默模式：不打印人类可读报告（JSON 模式仍输出）")
+    args = parser.parse_args(argv)
+
+    result = inspect()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif not args.quiet:
+        print(render_human(result))
+
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

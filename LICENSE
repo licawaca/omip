@@ -1,0 +1,58 @@
+omip 非商业使用许可协议（omip Non-Commercial License）
+
+Copyright (c) 2026 omip contributors
+
+本软件（包括 omip 项目的原创源代码、安装包、可执行程序及随附文档，以下统称“本软件”）依据以下条款授权使用：
+
+一、允许的使用范围
+1. 允许任何个人或非营利组织出于个人学习、研究、音乐创作及其他非商业目的，免费下载、安装、运行、复制、修改及免费分发本软件。
+2. 任何复制、修改或免费分发本软件的副本或衍生作品，必须完整保留上述版权声明与本许可协议文本。
+
+二、禁止销售与商业使用
+1. 未经版权方事先明确书面授权，严格禁止以任何形式对本软件（包括原版、修改版、二次打包安装包、整合包、镜像或衍生版本）进行销售、售卖、转卖、付费下载、收费代装、付费群/会员打包分发、捆绑收费或用于任何直接或间接的商业盈利目的。
+2. 禁止以收费提供本软件本身或其运行环境配置为主要内容开展商业服务。
+3. 说明：用户使用本软件处理自身合法拥有版权或已获合法授权的音频所生成的 MIDI / 分轨文件，其权益归原音频权利人及用户依法享有，不受本软件禁售条款限制；但不得据此销售或转卖本软件本身。
+
+三、第三方组件声明
+本许可协议仅适用于 omip 项目自身原创代码与打包发行物，不改变本软件所依赖的第三方开源组件（如 PySide6、Demucs、Transkun、Aria-AMT 推理适配代码、内置音色库 MuseScore_General.sf3 等）及各 AI 模型权重原本所遵循的开源许可证。相关组件的许可信息详见随附的 THIRD_PARTY_LICENSES.md 及 src/midi_ai/resources/licenses/ 目录。
+
+四、免责声明
+本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性及非侵权担保。在任何情况下，作者或版权持有人均不对因使用或无法使用本软件而引起的任何索赔、损害或其他责任承担责任。
+
+--------------------------------------------------------------------------------
+
+omip Non-Commercial License
+
+Copyright (c) 2026 omip contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), for
+non-commercial purposes only, to use, copy, modify, merge, publish, and
+distribute copies of the Software free of charge, subject to the following
+conditions:
+
+1. Attribution and Notice:
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+2. No Sale / Non-Commercial Restriction:
+   You may NOT sell, resell, sublicense for a fee, bundle for commercial sale,
+   offer paid downloads/installations, or otherwise use or distribute the
+   Software (in original, modified, or repackaged form) for commercial
+   advantage or monetary compensation without prior written permission from
+   the copyright holders.
+
+3. Third-Party Components:
+   This license applies solely to the original code and packaging of omip.
+   Third-party open-source libraries, bundled SoundFont assets, and AI model
+   weights remain governed by their respective original licenses as documented
+   in THIRD_PARTY_LICENSES.md and src/midi_ai/resources/licenses/.
+
+4. Disclaimer of Warranty and Limitation of Liability:
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
