@@ -4,7 +4,7 @@
 
 # omip
 
-Windows 桌面端音频分轨与钢琴扒谱转 MIDI 工具
+Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工具 (Audio to MIDI / Piano Transcription)
 
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0078D6?style=flat-square)](https://github.com/licawaca/omip/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square)](https://www.python.org/)
@@ -18,7 +18,7 @@ Windows 桌面端音频分轨与钢琴扒谱转 MIDI 工具
 
 ---
 
-omip 是一个运行于 Windows 10 / 11（64 位）本地的音频分轨与钢琴扒谱桌面工具：导入音频（或视频音轨） -> 音轨分离 -> 钢琴转写 -> 钢琴卷帘编辑 -> 试听与导出 MIDI / 分轨音频。
+omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与分轨扒谱桌面工具，可以把 MP3 / WAV / FLAC 或视频音轨转成钢琴 MIDI：导入音频（或视频音轨） -> 音轨分离 -> 钢琴转写 -> 内置钢琴卷帘 MIDI 编辑器微调 -> 实时试听与导出标准 MIDI / 分轨音频。
 
 有 NVIDIA 独显时自动开启 CUDA 加速；无独显、核显或老驱动环境自动无感回退到 CPU，使用内置的 **Transkun 2.0** 也能正常出稿。
 
