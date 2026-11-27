@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal
 
 from ...core.audio import waveform_peaks
 from ...logging_setup import get_logger
@@ -47,16 +48,24 @@ class WaveformLoader(QObject):
         self.buckets = buckets
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(2)
+        self._pool.setThreadPriority(QThread.Priority.LowPriority)
+        self._lock = threading.Lock()
         self._in_flight: set[str] = set()
         self._loaded: set[str] = set()
         self._peaks: dict[str, np.ndarray] = {}
         self._generation: dict[str, int] = {}
+        self._epoch = 0
         # 应用退出 / 页面销毁时在飞任务仍在跑，回调必须能安全放弃
-        self._dead = False
-        self.destroyed.connect(self._mark_dead)
+        alive = [True]
+        self._alive = alive
+        self.destroyed.connect(lambda *_a, a=alive: a.__setitem__(0, False))
+
+    @property
+    def _dead(self) -> bool:
+        return not self._alive[0]
 
     def _mark_dead(self, *_args) -> None:
-        self._dead = True
+        self._alive[0] = False
 
     @staticmethod
     def _key(path: str | pathlib.Path) -> str:
@@ -67,51 +76,55 @@ class WaveformLoader(QObject):
 
     def load(self, path: str | pathlib.Path) -> None:
         key = self._key(path)
-        if key in self._in_flight or key in self._loaded:
-            return
-        self._generation[key] = self._generation.get(key, 0) + 1
-        self._in_flight.add(key)
-        self._pool.start(_Job(key, self.buckets, self._generation[key], self._done))
+        with self._lock:
+            if not self._alive[0] or key in self._in_flight or key in self._loaded:
+                return
+            gen = self._generation.get(key, 0) + 1
+            self._generation[key] = gen
+            self._in_flight.add(key)
+            token = (self._epoch, gen)
+        self._pool.start(_Job(key, self.buckets, token, self._done))
 
-    def _done(self, path: str, generation: int, peaks: np.ndarray) -> None:
-        self._in_flight.discard(path)
-        if self._dead:
-            # 加载器已随窗口/页面销毁，结果无处投递
-            return
-        if self._generation.get(path) != generation:
-            # 期间被 forget() 过，结果已过期，直接丢弃
-            return
-        self._loaded.add(path)
-        self._peaks[path] = peaks
+    def _done(self, path: str, generation, peaks: np.ndarray) -> None:
+        with self._lock:
+            if isinstance(generation, tuple):
+                epoch, gen = generation
+            else:
+                epoch, gen = self._epoch, generation
+            if not self._alive[0] or epoch != self._epoch or self._generation.get(path) != gen:
+                return
+            self._in_flight.discard(path)
+            self._loaded.add(path)
+            self._peaks[path] = peaks
         try:
             self.ready.emit(path, peaks)
         except RuntimeError:
-            # 竞争窗口：C++ 对象刚被销毁（应用退出）
             log.debug("波形结果丢弃（加载器已销毁）：%s", path)
 
     def cached(self, path: str | pathlib.Path) -> np.ndarray | None:
         """已算好的峰值（没有则返回 None）。"""
-        return self._peaks.get(self._key(path))
+        key = self._key(path)
+        with self._lock:
+            return self._peaks.get(key)
 
     def forget(self, path: str | pathlib.Path) -> None:
         """丢弃缓存并使在飞任务失效；下次 ``load()`` 会重新计算。"""
         key = self._key(path)
-        self._generation[key] = self._generation.get(key, 0) + 1
-        self._in_flight.discard(key)
-        self._loaded.discard(key)
-        self._peaks.pop(key, None)
+        with self._lock:
+            self._generation[key] = self._generation.get(key, 0) + 1
+            self._in_flight.discard(key)
+            self._loaded.discard(key)
+            self._peaks.pop(key, None)
 
     def forget_all(self) -> None:
-        """释放全部峰值缓存，并让所有在飞任务的结果失效。
-
-        重新导入 / 清空工程时调用：numpy 峰值数组是长时间使用后内存增长的主要
-        来源之一，必须主动清空而不是等 GC 兜底。
-        """
-        for key in list(self._peaks):
-            self._generation[key] = self._generation.get(key, 0) + 1
-        self._in_flight.clear()
-        self._loaded.clear()
-        self._peaks.clear()
+        """释放全部峰值缓存，并让所有在飞任务的结果失效。"""
+        with self._lock:
+            self._epoch += 1
+            for key in set(self._peaks) | set(self._in_flight) | set(self._loaded):
+                self._generation[key] = self._generation.get(key, 0) + 1
+            self._in_flight.clear()
+            self._loaded.clear()
+            self._peaks.clear()
 
     def wait_for_all(self, timeout_ms: int = 5000) -> None:
         self._pool.waitForDone(timeout_ms)

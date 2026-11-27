@@ -193,6 +193,7 @@ class MidiDict:
 
     def remove_redundant_pedals(self) -> "MidiDict":
         """删除未影响任何音符的冗余踏板开关对。"""
+        self.pedal_msgs.sort(key=lambda m: (int(m["tick"]), int(m["data"])))
 
         def _is_pedal_useful(
             pedal_start_tick: int,
@@ -319,7 +320,20 @@ def dict_to_midi(mid_data: dict[str, Any]) -> mido.MidiFile:
             )
 
     def _sort_key(msg: Any) -> tuple[int, int]:
-        return (int(msg.time), int(getattr(msg, "velocity", 1000)))
+        mtype = msg.type
+        if mtype == "set_tempo":
+            prio = 0
+        elif mtype == "program_change":
+            prio = 1
+        elif mtype == "note_off" or (mtype == "note_on" and int(getattr(msg, "velocity", 0)) == 0):
+            prio = 2
+        elif mtype == "control_change":
+            prio = 3
+        elif mtype == "note_on":
+            prio = 4
+        else:
+            prio = 5
+        return (int(msg.time), prio)
 
     sorted_msgs = sorted(raw_msgs, key=_sort_key)
     prev_tick = 0

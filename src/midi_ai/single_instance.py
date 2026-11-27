@@ -55,20 +55,27 @@ _ERROR_ALREADY_EXISTS = 183  # winerror.ERROR_ALREADY_EXISTS
 
 # use_last_error=True 必须显式指定：否则 CreateMutexW 的 GetLastError 语义
 # 拿不到，无法区分「我新建了互斥量」与「别人已经持有同名互斥量」。
-_kernel32 = (
-    ctypes.WinDLL("kernel32", use_last_error=True) if sys.platform == "win32" else None
-)
+if sys.platform == "win32":
+    from ctypes import wintypes as _wintypes  # noqa: PLC0415
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, _wintypes.BOOL, _wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = ctypes.c_void_p
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = _wintypes.BOOL
+else:
+    _kernel32 = None
 
 
 # ----------------------------------------------------------------------
 # 命名互斥量（句柄生命周期 = 进程生命周期，故意不关闭）
 # ----------------------------------------------------------------------
 def create_named_mutex(name: str) -> int | None:
-    """创建命名互斥量，返回句柄；已存在时同样返回句柄但 ``owned`` 为 False。"""
-    if sys.platform != "win32" or not name:
+    """创建命名互斥量，返回句柄；已存在时同样返回句柄。"""
+    if sys.platform != "win32" or not name or _kernel32 is None:
         return None
     try:
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
+        handle = _kernel32.CreateMutexW(None, False, name)
     except Exception:  # noqa: BLE001 - 不能因互斥量失败而拒绝启动
         return None
     return int(handle) if handle else None
@@ -155,16 +162,27 @@ class SingleInstanceGuard(QObject):
         status, handle = probe_mutex(self._mutex_name)
         if status == "free":
             self._mutex_handle = handle
-            self._listen_recovered()
+            if not self._listen_recovered():
+                log.warning("单实例服务监听失败（service=%s）", self._server_name)
             self.is_first_instance = True
             return True
 
         if status == "taken":
-            # 已有持有者：可能是活实例，也可能是刚崩溃的残留
-            if self._send_activate():
+            # 已有持有者：区分「明确无管道服务端（崩溃残留）」与「活实例初始化中/繁忙超时」
+            outcome = self._send_activate_status()
+            if outcome == "ack":
+                self.is_first_instance = False
+                return False
+            if outcome == "timeout":
+                # 首实例可能正构造主窗口尚未跑进事件循环：短等重试一次，若仍存在服务端则绝不双开
+                if self._send_activate_status() == "ack":
+                    self.is_first_instance = False
+                    return False
                 self.is_first_instance = False
                 return False
             QLocalServer.removeServer(self._server_name)
+            if self._mutex_handle is None:
+                self._mutex_handle = create_named_mutex(self._mutex_name)
             self._listen_recovered()
             self.is_first_instance = True
             return True
@@ -217,15 +235,23 @@ class SingleInstanceGuard(QObject):
             socket = server.nextPendingConnection()
             if socket is None:
                 continue
-            socket.readyRead.connect(lambda s=socket: self._read_socket(s))
+            buf = bytearray()
+            socket.readyRead.connect(lambda s=socket, b=buf: self._read_socket(s, b))
             socket.disconnected.connect(socket.deleteLater)
 
-    def _read_socket(self, socket: QLocalSocket) -> None:
+    def _read_socket(self, socket: QLocalSocket, buf: bytearray | None = None) -> None:
         try:
-            payload = bytes(socket.readAll())
+            chunk = bytes(socket.readAll())
         except Exception:  # noqa: BLE001 - 对端异常断开，忽略
-            payload = b""
+            chunk = b""
+        if buf is not None:
+            buf.extend(chunk)
+            payload = bytes(buf)
+        else:
+            payload = chunk
         if ACTIVATE_TOKEN in payload:
+            if buf is not None:
+                buf.clear()
             self.activated.emit()
             # 回执让第二实例确认对面确实是活着的守卫进程，而不是崩溃残留管道
             try:
@@ -235,50 +261,66 @@ class SingleInstanceGuard(QObject):
                 pass
 
     # ------------------------------------------------------------------
-    def _send_activate(self) -> bool:
-        """第二实例：连上既有服务并投递 ACTIVATE，等回执。
-
-        只有在超时内收到 ``ACK_TOKEN`` 才认定对面是活实例；否则视为僵死残留，
-        交由调用方 ``removeServer`` 后接管，保证软件一定打得开。
-
-        等待期间跑一个嵌套事件循环而不是 ``waitForReadyRead``：后者会阻塞整条
-        线程，首个实例的 ``newConnection`` / ``readyRead`` 信号就永远送不进来，
-        同进程自测会假失败（跨进程时各自有事件循环才碰巧能通）。
-        """
+    def _send_activate_status(self) -> str:
+        """向既有服务投递 ACTIVATE；返回 ``ack`` / ``no_server`` / ``timeout``。"""
         socket: QLocalSocket | None = None
         try:
             socket = QLocalSocket(self)
             socket.setServerName(self._server_name)
             socket.connectToServer(QIODevice.OpenModeFlag.ReadWrite)
             if not socket.waitForConnected(_CONNECT_TIMEOUT_MS):
+                err = socket.error()
                 socket.abort()
-                return False
-            socket.write(ACTIVATE_TOKEN)
-            socket.flush()
+                if err in (
+                    QLocalSocket.LocalSocketError.ServerNotFoundError,
+                    QLocalSocket.LocalSocketError.ConnectionRefusedError,
+                ):
+                    return "no_server"
+                return "timeout"
 
+            recv_buf = bytearray()
             loop = QEventLoop(socket)
             timer = QTimer(socket)
             timer.setSingleShot(True)
             timer.timeout.connect(loop.quit)
-            socket.readyRead.connect(loop.quit)
+
+            def _on_ready() -> None:
+                try:
+                    recv_buf.extend(bytes(socket.readAll()))
+                except Exception:  # noqa: BLE001
+                    pass
+                if ACK_TOKEN in recv_buf:
+                    loop.quit()
+
+            socket.readyRead.connect(_on_ready)
             socket.errorOccurred.connect(lambda *_args: loop.quit())
 
-            timer.start(_CONNECT_TIMEOUT_MS)
-            loop.exec()
-            timer.stop()
+            socket.write(ACTIVATE_TOKEN)
+            socket.flush()
 
-            if not socket.isOpen():
-                return False
-            if ACK_TOKEN not in bytes(socket.readAll()):
-                return False
+            if socket.bytesAvailable() > 0:
+                _on_ready()
+            if ACK_TOKEN not in recv_buf:
+                timer.start(_CONNECT_TIMEOUT_MS)
+                loop.exec()
+                timer.stop()
+
+            if socket.bytesAvailable() > 0:
+                _on_ready()
+            if ACK_TOKEN not in recv_buf:
+                return "timeout"
             socket.disconnectFromServer()
             socket.waitForDisconnected(_WRITE_TIMEOUT_MS)
-            return True
-        except Exception:  # noqa: BLE001 - 连接异常一律按「无响应」处理
-            return False
+            return "ack"
+        except Exception:  # noqa: BLE001
+            return "no_server"
         finally:
             if socket is not None:
                 socket.deleteLater()
+
+    def _send_activate(self) -> bool:
+        """第二实例：连上既有服务并投递 ACTIVATE，等回执。"""
+        return self._send_activate_status() == "ack"
 
 
 # ----------------------------------------------------------------------

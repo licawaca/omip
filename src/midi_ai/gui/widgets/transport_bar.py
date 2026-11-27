@@ -331,7 +331,12 @@ class TransportBar(QWidget):
         for i in range(self._engine_box.count()):
             if self._engine_box.itemData(i) == engine:
                 if self._engine_box.currentIndex() != i:
-                    self._engine_box.setCurrentIndex(i)
+                    self._engine_box.blockSignals(True)
+                    try:
+                        self._engine_box.setCurrentIndex(i)
+                    finally:
+                        self._engine_box.blockSignals(False)
+                self._refresh_engine_tooltip()
                 return
 
     def set_mix(self, value: float) -> None:
@@ -442,9 +447,11 @@ class TransportBar(QWidget):
                 self._slider.set_position_quietly(int(seconds / total * 1000))
             else:
                 self._slider.set_position_quietly(0)
-        self._set_time_text(f"{format_time(seconds)} / {format_time(total)}")
+            self._set_time_text(f"{format_time(seconds)} / {format_time(total)}")
 
     def _on_duration(self, seconds: float) -> None:
+        if self._preview_mode:
+            return
         self._duration = max(float(seconds or 0.0), 0.0)
         total = self.total_duration()
         self._set_time_text(

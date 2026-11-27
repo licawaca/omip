@@ -32,28 +32,47 @@ def slice_audio_segments(
     pad_last: bool = True,
 ) -> list[torch.Tensor]:
     """将 16 kHz 单声道波形按 30s 窗口 + 10s 步长切分为与上游一致的片段列表。"""
+    if int(stride_factor) < 1:
+        raise ValueError(f"非法步长因子：{stride_factor}")
+    chunk_samples = N_SAMPLES
+    stride_samples = chunk_samples // int(stride_factor)
+    if stride_samples <= 0 or chunk_samples % stride_samples != 0:
+        raise ValueError(f"非法步长因子：{stride_factor}")
+
     if isinstance(wav, np.ndarray):
         arr = np.asarray(wav, dtype=np.float32)
+        if arr.ndim > 2:
+            raise ValueError(f"不支持超过 2 维的音频数组：{arr.shape}")
         if arr.ndim == 2:
-            arr = arr.mean(axis=1)
+            axis = 0 if (arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]) else 1
+            arr = arr.mean(axis=axis)
         tensor = torch.from_numpy(np.ascontiguousarray(arr))
     else:
         tensor = wav.detach().to(dtype=torch.float32, device="cpu")
+        if tensor.ndim > 2:
+            raise ValueError(f"不支持超过 2 维的音频张量：{tuple(tensor.shape)}")
         if tensor.ndim == 2:
-            tensor = tensor.mean(dim=-1)
-
-    chunk_samples = N_SAMPLES
-    stride_samples = chunk_samples // stride_factor
-    if chunk_samples % stride_samples != 0:
-        raise ValueError(f"非法步长因子：{stride_factor}")
+            dim = 0 if (tensor.shape[0] <= 8 and tensor.shape[1] > tensor.shape[0]) else -1
+            tensor = tensor.mean(dim=dim)
 
     total = int(tensor.shape[0])
     if total == 0:
         return []
 
     if total <= chunk_samples:
-        if pad_last and total < chunk_samples:
-            return [F.pad(tensor, (0, chunk_samples - total), value=0.0)]
+        if pad_last:
+            segs = [
+                F.pad(tensor, (0, chunk_samples - total), value=0.0)
+                if total < chunk_samples
+                else tensor
+            ]
+            # 20s..30s 音频只切片 1 次会在 _update_seq_end_idxs_(>=20s) 截断，需补滑窗尾段覆盖 20-30s
+            if total > (chunk_samples - stride_samples):
+                tail = tensor[stride_samples:]
+                segs.append(
+                    F.pad(tail, (0, chunk_samples - tail.shape[0]), mode="constant", value=0.0)
+                )
+            return segs
         return [tensor]
 
     segments: list[torch.Tensor] = []

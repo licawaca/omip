@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import math
+import os
 import pathlib
+import threading
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -28,7 +31,7 @@ def _latin1(text: str) -> str:
     return str(text).encode("latin-1", "replace").decode("latin-1")
 
 
-@dataclass
+@dataclass(slots=True)
 class MidiNote:
     start: float
     end: float
@@ -36,8 +39,10 @@ class MidiNote:
     velocity: int = 80
 
     def __post_init__(self) -> None:
-        self.start = max(0.0, float(self.start))
-        self.end = max(self.start, float(self.end))
+        s = float(self.start)
+        e = float(self.end)
+        self.start = max(0.0, s) if math.isfinite(s) else 0.0
+        self.end = max(self.start, e) if math.isfinite(e) else self.start
         self.pitch = int(self.pitch)
         self.velocity = int(max(1, min(127, self.velocity)))
 
@@ -137,18 +142,32 @@ class MidiProject:
         return cls(tracks=tracks, tempo=tempo, name=name or source)
 
     def to_pretty_midi(self) -> pretty_midi.PrettyMIDI:
-        pm = pretty_midi.PrettyMIDI(resolution=self.ticks_per_beat)
+        tpb = max(1, int(self.ticks_per_beat))
+        tempo_bpm = (
+            max(20.0, float(self.tempo))
+            if math.isfinite(self.tempo) and self.tempo > 0
+            else float(DEFAULT_MIDI_TEMPO)
+        )
+        pm = pretty_midi.PrettyMIDI(resolution=tpb)
         for tr in self.tracks:
-            inst = pretty_midi.Instrument(program=tr.program, is_drum=tr.is_drum,
-                                          name=_latin1(tr.name))
+            inst = pretty_midi.Instrument(
+                program=max(0, min(127, int(tr.program))),
+                is_drum=tr.is_drum,
+                name=_latin1(tr.name),
+            )
             for n in tr.notes:
                 inst.notes.append(
-                    pretty_midi.Note(start=n.start, end=n.end, pitch=n.pitch, velocity=n.velocity)
+                    pretty_midi.Note(
+                        start=max(0.0, float(n.start)),
+                        end=max(float(n.start), float(n.end)),
+                        pitch=max(0, min(127, int(n.pitch))),
+                        velocity=max(1, min(127, int(n.velocity))),
+                    )
                 )
             pm.instruments.append(inst)
         # 速度写入 tick scale
         try:
-            pm._tick_scales = [(0, 60.0 / (self.tempo * self.ticks_per_beat))]
+            pm._tick_scales = [(0, 60.0 / (tempo_bpm * tpb))]
         except Exception:
             pass
         return pm
@@ -158,7 +177,7 @@ class MidiProject:
     # ------------------------------------------------------------------
     @classmethod
     def load(cls, path: str | pathlib.Path) -> "MidiProject":
-        """从标准 MIDI 文件读入（Type 0/1）。"""
+        """从标准 MIDI 文件读入（Type 0/1，支持多速度变化、轨名与通道 9 鼓组）。"""
         p = pathlib.Path(path)
         if not p.exists():
             raise ExportError(f"MIDI 文件不存在：{p}")
@@ -167,45 +186,103 @@ class MidiProject:
         except Exception as exc:
             raise ExportError(f"MIDI 解析失败：{exc}") from exc
 
-        tpb = mid.ticks_per_beat
-        tempo = int(round(60000000 / DEFAULT_MIDI_TEMPO))
-        proj = cls(tempo=DEFAULT_MIDI_TEMPO, ticks_per_beat=tpb, name=p.stem)
+        tpb = int(mid.ticks_per_beat) if (mid.ticks_per_beat and mid.ticks_per_beat > 0) else DEFAULT_MIDI_TICKS_PER_BEAT
+
+        # 第一遍扫描全部音轨收集全局速度表，分段积分换算秒数，避免多速漂移
+        default_us = int(round(60000000.0 / DEFAULT_MIDI_TEMPO))
+        tempo_events: list[tuple[int, int]] = []
+        for tr_msgs in mid.tracks:
+            abs_tick = 0
+            for msg in tr_msgs:
+                abs_tick += int(msg.time)
+                if msg.type == "set_tempo" and int(getattr(msg, "tempo", 0)) > 0:
+                    tempo_events.append((abs_tick, int(msg.tempo)))
+        tempo_events.sort(key=lambda pair: pair[0])  # Python sort 稳定：同 tick 保留最后出现者
+        tempo_changes: list[tuple[int, int]] = [(0, default_us)]
+        for tick, us in tempo_events:
+            if tempo_changes[-1][0] == tick:
+                tempo_changes[-1] = (tick, us)
+            else:
+                tempo_changes.append((tick, us))
+
+        def _tick_to_sec(tick: int) -> float:
+            if tick <= 0:
+                return 0.0
+            sec = 0.0
+            prev_t = 0
+            cur_us = tempo_changes[0][1]
+            for chg_t, chg_us in tempo_changes:
+                if chg_t >= tick:
+                    break
+                if chg_t > prev_t:
+                    sec += (chg_t - prev_t) / tpb * (cur_us / 1e6)
+                    prev_t = chg_t
+                cur_us = chg_us
+            if tick > prev_t:
+                sec += (tick - prev_t) / tpb * (cur_us / 1e6)
+            return sec
+
+        init_bpm = 60000000.0 / tempo_changes[0][1]
+        proj = cls(tempo=init_bpm, ticks_per_beat=tpb, name=p.stem)
 
         for idx, track in enumerate(mid.tracks):
-            tr = MidiTrack(name=f"Track {idx + 1}")
+            track_name = ""
+            prog_by_drum: dict[bool, int] = {False: 0, True: 0}
             abs_tick = 0
-            active: dict[tuple[int, int], tuple[int, int]] = {}  # (ch,pitch) -> (start_tick, velocity)
-            for msg in track:
-                abs_tick += msg.time
-                if msg.type == "set_tempo":
-                    tempo = msg.tempo
-                    proj.tempo = 60000000.0 / tempo
-                elif msg.type == "program_change":
-                    tr.program = msg.program
-                elif msg.type == "note_on" and msg.velocity > 0:
-                    key = (msg.channel, msg.note)
-                    if key in active:
-                        # 未关闭的重复音符：先补一条
-                        st, vel = active.pop(key)
-                        tr.add(MidiNote(
-                            start=mido.tick2second(st, tpb, tempo),
-                            end=mido.tick2second(abs_tick, tpb, tempo),
-                            pitch=msg.note, velocity=vel,
-                        ))
-                    active[key] = (abs_tick, msg.velocity)
-                elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
-                    key = (msg.channel, msg.note)
-                    if key in active:
-                        st, vel = active.pop(key)
-                        tr.add(MidiNote(
-                            start=mido.tick2second(st, tpb, tempo),
-                            end=mido.tick2second(abs_tick, tpb, tempo),
-                            pitch=msg.note, velocity=vel,
-                        ))
-            tr.sort()
-            proj.tracks.append(tr)
+            active: dict[tuple[int, int], tuple[int, int]] = {}  # (ch, pitch) -> (start_tick, velocity)
+            buckets: dict[bool, list[MidiNote]] = {False: [], True: []}
 
-        proj.tracks = [t for t in proj.tracks if t.notes]
+            for msg in track:
+                abs_tick += int(msg.time)
+                if msg.type == "track_name" and getattr(msg, "name", ""):
+                    track_name = str(msg.name)
+                elif msg.type == "program_change":
+                    is_d = int(getattr(msg, "channel", 0)) == 9
+                    prog_by_drum[is_d] = max(0, min(127, int(msg.program)))
+                elif msg.type == "note_on" and msg.velocity > 0:
+                    ch = int(msg.channel)
+                    key = (ch, int(msg.note))
+                    if key in active:
+                        st, vel = active.pop(key)
+                        buckets[ch == 9].append(MidiNote(
+                            start=_tick_to_sec(st),
+                            end=_tick_to_sec(max(st + 1, abs_tick)),
+                            pitch=int(msg.note), velocity=vel,
+                        ))
+                    active[key] = (abs_tick, int(msg.velocity))
+                elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                    ch = int(msg.channel)
+                    key = (ch, int(msg.note))
+                    if key in active:
+                        st, vel = active.pop(key)
+                        buckets[ch == 9].append(MidiNote(
+                            start=_tick_to_sec(st),
+                            end=_tick_to_sec(max(st + 1, abs_tick)),
+                            pitch=int(msg.note), velocity=vel,
+                        ))
+
+            # 轨尾尚未闭合的音符按轨末时刻补齐，避免静默丢失
+            for (ch, pitch), (st, vel) in active.items():
+                buckets[ch == 9].append(MidiNote(
+                    start=_tick_to_sec(st),
+                    end=_tick_to_sec(max(st + 1, abs_tick)),
+                    pitch=pitch, velocity=vel,
+                ))
+
+            for is_d in (False, True):
+                notes = buckets[is_d]
+                if not notes:
+                    continue
+                default_name = f"Drums {idx + 1}" if is_d else f"Track {len(proj.tracks) + 1}"
+                tr = MidiTrack(
+                    name=track_name or default_name,
+                    notes=notes,
+                    program=0 if is_d else prog_by_drum[False],
+                    is_drum=is_d,
+                )
+                tr.sort()
+                proj.tracks.append(tr)
+
         if not proj.tracks:
             proj.tracks.append(MidiTrack(name="Track 1"))
         return proj
@@ -246,9 +323,16 @@ def export_midi(project: MidiProject, path: str | pathlib.Path) -> pathlib.Path:
     out = pathlib.Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.{threading.get_ident()}.tmp.mid")
     try:
-        mid = mido.MidiFile(type=1, ticks_per_beat=project.ticks_per_beat)
-        tempo = int(round(60000000.0 / max(20.0, project.tempo)))
+        tpb = max(1, int(project.ticks_per_beat))
+        tempo_bpm = (
+            max(20.0, float(project.tempo))
+            if math.isfinite(project.tempo) and project.tempo > 0
+            else float(DEFAULT_MIDI_TEMPO)
+        )
+        mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+        tempo = int(round(60000000.0 / tempo_bpm))
 
         conductor = mido.MidiTrack()
         conductor.append(mido.MetaMessage("track_name", name=_latin1(project.name or "Conductor"), time=0))
@@ -263,40 +347,63 @@ def export_midi(project: MidiProject, path: str | pathlib.Path) -> pathlib.Path:
             mtrack.append(mido.MetaMessage("track_name", name=_latin1(tr.name), time=0))
             if not tr.is_drum:
                 mtrack.append(
-                    mido.Message("program_change", channel=ch, program=tr.program % 128, time=0)
+                    mido.Message("program_change", channel=ch, program=max(0, min(127, int(tr.program))), time=0)
                 )
 
-            events: list[tuple[int, int, str, MidiNote]] = []
+            # 按同音高防止重叠 note_on/note_on/note_off/note_off
+            per_pitch: dict[int, list[tuple[int, int, int]]] = {}
             for n in tr.notes:
-                start_tick = int(round(mido.second2tick(n.start, project.ticks_per_beat, tempo)))
-                end_tick = int(round(mido.second2tick(n.end, project.ticks_per_beat, tempo)))
-                if end_tick <= start_tick:
-                    end_tick = start_tick + 1
-                # 同 tick 时 note_off 优先（priority 0）
-                events.append((start_tick, 1, "on", n))
-                events.append((end_tick, 0, "off", n))
-            events.sort(key=lambda e: (e[0], e[1]))
+                pitch = max(0, min(127, int(n.pitch)))
+                vel = max(1, min(127, int(n.velocity)))
+                start_tick = max(0, int(round(mido.second2tick(max(0.0, n.start), tpb, tempo))))
+                end_tick = max(start_tick + 1, int(round(mido.second2tick(max(0.0, n.end), tpb, tempo))))
+                per_pitch.setdefault(pitch, []).append((start_tick, end_tick, vel))
+
+            events: list[tuple[int, int, str, int, int]] = []
+            for pitch, items in per_pitch.items():
+                items.sort(key=lambda it: (it[0], it[1]))
+                for idx_i, (st, en, vel) in enumerate(items):
+                    if idx_i + 1 < len(items):
+                        nxt_st = items[idx_i + 1][0]
+                        if en > nxt_st:
+                            en = max(st, nxt_st)
+                    if en <= st:
+                        en = st + 1
+                        if idx_i + 1 < len(items) and items[idx_i + 1][0] == st:
+                            continue
+                    # 同 tick 时 note_off 优先（priority 0）
+                    events.append((st, 1, "on", pitch, vel))
+                    events.append((en, 0, "off", pitch, 0))
+            events.sort(key=lambda e: (e[0], e[1], e[3]))
 
             last = 0
-            for tick, _, kind, n in events:
+            for tick, _, kind, pitch, vel in events:
                 delta = max(0, tick - last)
                 if kind == "on":
                     mtrack.append(mido.Message(
-                        "note_on", channel=ch, note=n.pitch % 128,
-                        velocity=n.velocity % 128, time=delta,
+                        "note_on", channel=ch, note=pitch, velocity=vel, time=delta,
                     ))
                 else:
                     mtrack.append(mido.Message(
-                        "note_off", channel=ch, note=n.pitch % 128, velocity=0, time=delta,
+                        "note_off", channel=ch, note=pitch, velocity=0, time=delta,
                     ))
                 last = tick
             mtrack.append(mido.MetaMessage("end_of_track", time=0))
             mid.tracks.append(mtrack)
 
-        mid.save(str(out))
+        mid.save(str(tmp))
+        os.replace(tmp, out)
     except ExportError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise ExportError(f"MIDI 导出失败：{exc}") from exc
 
     log.info("MIDI 已导出：%s（%d 轨 / %d 音符）", out, project.track_count, project.note_count)

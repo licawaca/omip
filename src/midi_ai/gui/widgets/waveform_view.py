@@ -29,6 +29,7 @@ class WaveformView(QWidget):
         self._cache_base: QPixmap | None = None
         self._cache_played: QPixmap | None = None
         self._cache_key: tuple | None = None
+        self._peaks_rev = 0
         self.setMinimumHeight(height)
         self.setMaximumHeight(height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -38,7 +39,8 @@ class WaveformView(QWidget):
     def set_peaks(self, peaks: np.ndarray) -> None:
         if peaks is self._peaks:
             return
-        self._peaks = np.asarray(peaks, dtype=np.float32) if peaks is not None else np.zeros((0, 2))
+        self._peaks = np.asarray(peaks, dtype=np.float32) if peaks is not None else np.zeros((0, 2), dtype=np.float32)
+        self._peaks_rev += 1
         self.update()
 
     def peaks(self) -> np.ndarray:
@@ -83,6 +85,8 @@ class WaveformView(QWidget):
 
     def clear(self) -> None:
         self._peaks = np.zeros((0, 2), dtype=np.float32)
+        self._peaks_rev += 1
+        self._cache_key = None
         self._progress = 0.0
         self._playhead = -1.0
         self.update()
@@ -103,10 +107,11 @@ class WaveformView(QWidget):
         peaks = self._peaks
         return (
             id(peaks),
+            self._peaks_rev,
             int(getattr(peaks, "size", 0)),
             self.width(),
             self.height(),
-            int(round(self.devicePixelRatioF())),
+            round(float(self.devicePixelRatioF()), 3),
         )
 
     def _new_cache_pixmap(self) -> QPixmap:
@@ -135,8 +140,8 @@ class WaveformView(QWidget):
                 return
 
             n = len(self._peaks)
+            cols = max(1, int(round(w)))
             mid = h / 2.0
-            bin_w = max(1.0, w / n)
             pen = QPen(
                 QColor(self._played_color if played else self._base_color),
                 1.0,
@@ -144,16 +149,23 @@ class WaveformView(QWidget):
             )
             painter.setPen(pen)
 
-            # NumPy 求列坐标与上下沿，再一次性交给 QPainterPath 描画，
-            # 避免逐列 Python drawLine 的调用开销。
-            top = mid - np.abs(self._peaks[:, 1]).astype(np.float64) * mid
-            bottom = mid + np.abs(self._peaks[:, 0]).astype(np.float64) * mid
+            peaks_f64 = np.abs(self._peaks).astype(np.float64)
+            if n > cols:
+                edges = np.linspace(0, n, cols + 1, dtype=np.int64)
+                neg = np.maximum.reduceat(peaks_f64[:, 0], edges[:-1])
+                pos = np.maximum.reduceat(peaks_f64[:, 1], edges[:-1])
+                xs = (np.arange(cols, dtype=np.float64) + 0.5) * (w / cols)
+            else:
+                neg = peaks_f64[:, 0]
+                pos = peaks_f64[:, 1]
+                xs = (np.arange(n, dtype=np.float64) + 0.5) * (w / n)
+            top = mid - pos * mid
+            bottom = mid + neg * mid
             np.maximum(bottom, top + 1.0, out=bottom)
-            xs = np.arange(n, dtype=np.float64) * bin_w
             path = QPainterPath()
-            for x, y0, y1 in zip(xs, top, bottom):
-                path.moveTo(float(x), float(y0))
-                path.lineTo(float(x), float(y1))
+            for x, y0, y1 in zip(xs.tolist(), top.tolist(), bottom.tolist()):
+                path.moveTo(x, y0)
+                path.lineTo(x, y1)
             painter.drawPath(path)
         finally:
             painter.end()
@@ -186,7 +198,7 @@ class WaveformView(QWidget):
                 clip_right = int(self._progress * w)
                 if clip_right > 0:
                     painter.save()
-                    painter.setClipRect(0, 0, min(clip_right, w), h)
+                    painter.setClipRect(0, 0, min(clip_right, w), h, Qt.ClipOperation.IntersectClip)
                     painter.drawPixmap(0, 0, self._cache_played)
                     painter.restore()
             if 0.0 <= self._playhead <= 1.0:

@@ -101,17 +101,15 @@ class SeekSlider(QSlider):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        # 交给基类登记按下状态（sliderDown / sliderPressed / 释放信号），
-        # 但它的 pageStep 跳变会立刻被下面的精确赋值覆盖。
-        super().mousePressEvent(event)
         self._pressed = True
         self._last_emitted = None
+        self.setSliderDown(True)
         self.setValue(self._value_at(event.position().x()))
         self._emit_seek()
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._pressed:
+        if self._pressed and (event.buttons() & Qt.MouseButton.LeftButton):
             self.setValue(self._value_at(event.position().x()))
             self._emit_seek()
             event.accept()
@@ -119,6 +117,29 @@ class SeekSlider(QSlider):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        was_pressed = self._pressed
         self._pressed = False
-        super().mouseReleaseEvent(event)
+        if was_pressed:
+            self.setValue(self._value_at(event.position().x()))
+        if self.isSliderDown():
+            self.setSliderDown(False)
+        else:
+            super().mouseReleaseEvent(event)
         self._emit_seek()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if self._pressed or self.isSliderDown():
+            self._pressed = False
+            self._last_emitted = self.ratio()
+            self.setSliderDown(False)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._pressed or self.isSliderDown():
+            self._pressed = False
+            self._last_emitted = self.ratio()
+            self.setSliderDown(False)
+        super().hideEvent(event)

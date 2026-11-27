@@ -15,6 +15,8 @@ import os
 import pathlib
 import re
 import shutil
+import threading
+import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Callable
@@ -206,8 +208,35 @@ def mix_stems_to_wav(
     out = pathlib.Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if len(valid) == 1:
-        shutil.copy2(valid[0], out)
-        return out
+        src_one = valid[0]
+        try:
+            if out.exists() and os.path.samefile(src_one, out):
+                return out
+        except OSError:
+            pass
+        tmp_one = out.with_name(f".{out.name}.{os.getpid()}.{threading.get_ident()}.mix.tmp.wav")
+        try:
+            with sf.SoundFile(str(src_one), mode="r") as reader:
+                sr = int(reader.samplerate)
+                ch = int(reader.channels)
+                with sf.SoundFile(
+                    str(tmp_one),
+                    mode="w",
+                    samplerate=sr,
+                    channels=ch,
+                    format="WAV",
+                    subtype="PCM_16",
+                ) as writer:
+                    while True:
+                        blk = reader.read(65536, dtype="float32", always_2d=True)
+                        if blk.shape[0] <= 0:
+                            break
+                        np.clip(blk, -1.0, 1.0, out=blk)
+                        writer.write(blk)
+            os.replace(tmp_one, out)
+            return out
+        finally:
+            tmp_one.unlink(missing_ok=True)
 
     blocksize = 65536
     # 第一遍：求样本级相加后的全局峰值（O(1) 内存），防止叠加削波
@@ -215,9 +244,16 @@ def mix_stems_to_wav(
     sr = 0
     channels = 0
     max_frames = 0
-    readers = [sf.SoundFile(str(p), mode="r") for p in valid]
+    readers: list = []
     try:
+        for p in valid:
+            readers.append(sf.SoundFile(str(p), mode="r"))
         sr = int(readers[0].samplerate)
+        for r, p in zip(readers, valid):
+            if int(r.samplerate) != sr:
+                raise SeparationError(
+                    f"分轨采样率不一致：{p.name} ({r.samplerate}Hz) vs {sr}Hz"
+                )
         channels = max(int(r.channels) for r in readers)
         max_frames = max(int(len(r)) for r in readers)
         pos = 0
@@ -242,7 +278,7 @@ def mix_stems_to_wav(
         for r in readers:
             r.seek(0)
 
-        tmp = out.with_name(f".{out.name}.mix.tmp.wav")
+        tmp = out.with_name(f".{out.name}.{os.getpid()}.{threading.get_ident()}.mix.tmp.wav")
         try:
             with sf.SoundFile(
                 str(tmp),
@@ -519,14 +555,21 @@ def _write_stems(
         except Exception:  # noqa: BLE001
             log.debug("before_write 钩子执行异常", exc_info=True)
 
-    stems: list[Stem] = []
-    for key, arr in prepared:
-        if scale < 1.0:
-            arr = arr * scale
-        path = out_base / f"{key}.wav"
-        tmp_path = out_base / f".{key}.{os.getpid()}.tmp.wav"
-        try:
+    staged: list[tuple[str, pathlib.Path, pathlib.Path, int, float]] = []
+    tid = threading.get_ident()
+    pid = os.getpid()
+    try:
+        for key, arr in prepared:
+            if scale < 1.0:
+                arr = arr * scale
+            path = out_base / f"{key}.wav"
+            tmp_path = out_base / f".{key}.{pid}.{tid}.{uuid.uuid4().hex[:6]}.tmp.wav"
             sf.write(str(tmp_path), arr.T, sr, subtype="PCM_16")
+            rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
+            staged.append((key, path, tmp_path, int(arr.shape[0]), rms))
+
+        stems: list[Stem] = []
+        for key, path, tmp_path, n_ch, rms in staged:
             last_err: OSError | None = None
             for attempt in range(8):
                 try:
@@ -546,25 +589,25 @@ def _write_stems(
                 raise SeparationError(
                     f"写入音轨 {key}.wav 失败（文件可能正被占用）：{last_err}"
                 ) from last_err
-        finally:
+            stems.append(
+                Stem(
+                    key=key,
+                    name=STEM_DISPLAY.get(key, key),
+                    path=path,
+                    duration=duration,
+                    sample_rate=sr,
+                    channels=n_ch,
+                    peak_rms=rms,
+                )
+            )
+            log.info("音轨 %s 已写出：%s (%.2fs, rms=%.4f)", key, path, duration, rms)
+        return stems
+    finally:
+        for _key, _path, tmp_path, _n_ch, _rms in staged:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
-        stems.append(
-            Stem(
-                key=key,
-                name=STEM_DISPLAY.get(key, key),
-                path=path,
-                duration=duration,
-                sample_rate=sr,
-                channels=int(arr.shape[0]),
-                peak_rms=rms,
-            )
-        )
-        log.info("音轨 %s 已写出：%s (%.2fs, rms=%.4f)", key, path, duration, rms)
-    return stems
 
 
 class DemucsSeparator:
@@ -615,16 +658,25 @@ class DemucsSeparator:
             else:
                 raise
 
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
+
         sr = int(model.samplerate)
         sources = list(model.sources)
 
         if progress_cb:
             progress_cb(0.02, "解码音频")
         data, _sr2 = decode_float(src, sample_rate=sr, channels=2)
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
         if data.shape[0] == 1:
             data = np.concatenate([data, data], axis=0)
+        elif data.shape[0] > 2:
+            data = data[:2]
         mix_cpu = torch.from_numpy(np.ascontiguousarray(data)).unsqueeze(0)
         total = int(mix_cpu.shape[-1])
+        if total <= 0:
+            raise SeparationError(f"解码后的音频为空：{src.name}")
 
         try:
             from demucs.apply import apply_model  # noqa: PLC0415
@@ -731,6 +783,7 @@ class DemucsSeparator:
                     )
                     if progress_cb:
                         progress_cb(0.05, "显存不足，已自动切换 CPU 完成分离")
+                    model = None
                     self._mm.unload(model_key)
                     empty_cache()
                     cpu_model = self._mm.load_demucs(
@@ -745,8 +798,12 @@ class DemucsSeparator:
                             f"demucs CPU 回退推理失败：{exc3}"
                         ) from exc3
         finally:
+            model = None
             del mix_cpu
             empty_cache()
+
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
 
         if out.shape[0] != 1:
             out = out[:1]

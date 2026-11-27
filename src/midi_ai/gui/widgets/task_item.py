@@ -72,26 +72,39 @@ class TaskItem(QWidget):
 
     def update_from(self, task: Task) -> None:
         label, css = _STATE_LABEL.get(task.state, ("未知", "muted"))
-        self._state.setText(label)
-        self._state.setObjectName(css)
-        self._state.setStyleSheet("")
+        if self._state.text() != label:
+            self._state.setText(label)
+        if self._state.objectName() != css:
+            self._state.setObjectName(css)
+            self._state.style().unpolish(self._state)
+            self._state.style().polish(self._state)
 
         if task.state == TaskState.RUNNING:
             if task.progress < 0:
-                self._bar.setRange(0, 0)  # 不定进度
-                self._bar.setValue(0)
+                rng_min, rng_max, val = 0, 0, 0
             else:
-                self._bar.setRange(0, 100)
-                self._bar.setValue(int(task.progress * 100))
+                rng_min, rng_max, val = 0, 100, int(task.progress * 100)
         elif task.state == TaskState.DONE:
-            self._bar.setRange(0, 100)
-            self._bar.setValue(100)
+            rng_min, rng_max, val = 0, 100, 100
         else:
-            self._bar.setRange(0, 100)
-            self._bar.setValue(0)
+            rng_min, rng_max, val = 0, 100, 0
 
-        self._stage.setText(task.stage or "")
+        if self._bar.minimum() != rng_min or self._bar.maximum() != rng_max:
+            self._bar.setRange(rng_min, rng_max)
+        if self._bar.value() != val:
+            self._bar.setValue(val)
+
+        stage_text = task.stage or ""
+        if self._stage.text() != stage_text:
+            self._stage.setText(stage_text)
         msg = task.message or task.error or ""
-        self._message.setText(msg)
-        self._message.setObjectName("danger" if task.state == TaskState.FAILED else "muted")
-        self._cancel_btn.setVisible(task.state in (TaskState.PENDING, TaskState.RUNNING))
+        if self._message.text() != msg:
+            self._message.setText(msg)
+        msg_obj = "danger" if task.state == TaskState.FAILED else "muted"
+        if self._message.objectName() != msg_obj:
+            self._message.setObjectName(msg_obj)
+            self._message.style().unpolish(self._message)
+            self._message.style().polish(self._message)
+        show_cancel = task.state in (TaskState.PENDING, TaskState.RUNNING)
+        if self._cancel_btn.isHidden() == show_cancel:
+            self._cancel_btn.setVisible(show_cancel)

@@ -70,9 +70,13 @@ def detect_bpm(
         y, sr = fast
     else:
         y, sr = decode_float(audio_path, sample_rate=_SAMPLE_RATE, channels=1)
-    if y is None or len(y) == 0:
+    if y is None:
         raise ValueError(f"无法解码音频：{audio_path.name}")
     y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if y.size == 0:
+        raise ValueError(f"无法解码音频：{audio_path.name}")
+    if not np.isfinite(y).all():
+        y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
     limit = int(max_seconds * sr)
     if limit > 0 and y.size > limit:
         y = y[:limit]
@@ -80,7 +84,7 @@ def detect_bpm(
     # 去掉直流与整体响度过低的片段影响
     y = y - float(np.mean(y))
     peak = float(np.max(np.abs(y))) if y.size else 0.0
-    if peak < 1e-5:
+    if not math.isfinite(peak) or peak < 1e-5:
         raise ValueError("音频接近静音，无法估算 BPM")
     y = y / peak
 

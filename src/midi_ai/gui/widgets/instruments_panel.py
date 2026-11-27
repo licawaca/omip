@@ -338,6 +338,7 @@ class InstrumentsPanel(QWidget):
         self._rebuild_file_list()
         if self._active >= len(self._files):
             self._active = len(self._files) - 1
+        self._active_path = self._files[self._active].path if 0 <= self._active < len(self._files) else None
         self._rebuild()
 
     def set_active_index(self, index: int) -> None:
@@ -643,15 +644,22 @@ class InstrumentsPanel(QWidget):
     @staticmethod
     def _apply_row_state(row: dict[str, QWidget], state: dict) -> None:
         vol = row.get("vol")
-        if isinstance(vol, QSlider) and vol.value() != int(round(state["volume"] * 100)):
-            vol.setValue(int(round(state["volume"] * 100)))
-        # M / S 已改为可切换 QPushButton（旧的 QCheckBox 兼容保留）：两者都按
-        # ``isChecked()`` 同步，避免样式与底层状态出现任何偏差。
+        want_vol = int(round(state["volume"] * 100))
+        if isinstance(vol, QSlider) and vol.value() != want_vol:
+            vol.blockSignals(True)
+            try:
+                vol.setValue(want_vol)
+            finally:
+                vol.blockSignals(False)
         for field, key_name in (("mute", "muted"), ("solo", "solo")):
             btn = row.get(field)
             want = bool(state[key_name])
             if isinstance(btn, (QPushButton, QCheckBox)) and btn.isChecked() != want:
-                btn.setChecked(want)
+                btn.blockSignals(True)
+                try:
+                    btn.setChecked(want)
+                finally:
+                    btn.blockSignals(False)
 
     # ------------------------------------------------------------------
     # 重建

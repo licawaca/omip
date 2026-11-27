@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import sys
 import threading
 import traceback
@@ -25,16 +27,28 @@ F = TypeVar("F", bound=Callable)
 
 def safe(fn: F) -> F:
     """槽函数 / 回调装饰器：吞掉异常并记日志，保证 Qt 事件循环不受影响。"""
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        max_pos = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+    except (TypeError, ValueError):
+        has_varargs = True
+        max_pos = 0
 
+    @functools.wraps(fn)
     def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003
         try:
-            return fn(*args, **kwargs)
+            call_args = args if has_varargs else args[:max_pos]
+            return fn(*call_args, **kwargs)
         except Exception:  # noqa: BLE001 - 这就是本装饰器存在的意义
             log.error("GUI 回调异常已拦截：%s", getattr(fn, "__qualname__", fn),
                       exc_info=True)
 
-    wrapper.__name__ = getattr(fn, "__name__", "wrapped")
-    wrapper.__doc__ = getattr(fn, "__doc__", None)
     wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
     return wrapper  # type: ignore[return-value]
 
@@ -48,6 +62,9 @@ def install_uncaught_guard(logger=None) -> None:
     target = logger or log
 
     def _excepthook(exc_type, exc, tb):  # noqa: ANN001
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
         try:
             target.error("未捕获异常（已拦截，进程继续运行）：%s",
                          format_exc_info(exc_type, exc, tb))
@@ -55,6 +72,8 @@ def install_uncaught_guard(logger=None) -> None:
             pass
 
     def _threadhook(args) -> None:  # noqa: ANN001
+        if issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
+            return
         try:
             target.error("后台线程未捕获异常（已拦截）：%s",
                          format_exc_info(args.exc_type, args.exc_value,

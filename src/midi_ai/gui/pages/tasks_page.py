@@ -63,9 +63,15 @@ class TasksPage(QWidget):
         super().__init__(parent)
         self._tm = task_manager
         self._state = state
+        self._dead = False
+        self._alive = [True]
+        self._scan_seq = 0
+        self._clear_status_on_scan = True
         self._items: dict[str, TaskItem] = {}
         self._protected_provider = None
         self._cache_workers: set[_CacheWorker] = set()
+        alive = self._alive
+        self.destroyed.connect(lambda *_args: alive.__setitem__(0, False))
 
         header = QHBoxLayout()
         title = QLabel("任务队列")
@@ -96,7 +102,7 @@ class TasksPage(QWidget):
         outer.addWidget(scroll, 1)
         outer.addWidget(cache_box)
 
-        self._clear_btn.clicked.connect(self._tm.clear_finished)
+        self._clear_btn.clicked.connect(self._on_clear_finished)
         self._cancel_all_btn.clicked.connect(self._tm.cancel_all)
         self._tm.signals.task_added.connect(self._on_added)
         self._tm.signals.task_updated.connect(self._on_updated)
@@ -155,21 +161,32 @@ class TasksPage(QWidget):
             return self._state.settings.output_dir or ""
         return ""
 
-    def _refresh_cache(self) -> None:
+    def _refresh_cache(self, clear_status: bool = True) -> None:
+        self._scan_seq += 1
+        seq = self._scan_seq
+        self._clear_status_on_scan = bool(clear_status)
         self._cache_total.setText("缓存占用：计算中…")
         self._cache_cleanable.setText("可清理：计算中…")
         self._cache_refresh.setEnabled(False)
         worker = _CacheWorker("scan", self._output_dir())
+        worker.signals.setParent(self)
         self._cache_workers.add(worker)
-
-        def _done(result, w: _CacheWorker = worker) -> None:
-            self._cache_workers.discard(w)
-            self._on_cache_scanned(result)
-
-        worker.signals.done.connect(_done)
+        worker.signals.done.connect(lambda res, s=seq, w=worker: self._finish_scan_worker(s, w, res))
         QThreadPool.globalInstance().start(worker)
 
+    def _finish_scan_worker(self, seq: int, worker: _CacheWorker, result) -> None:
+        self._cache_workers.discard(worker)
+        if self._dead or not self._alive[0] or seq != self._scan_seq:
+            return
+        self._on_cache_scanned(result)
+
+    def _on_destroyed(self, *_args) -> None:
+        self._dead = True
+        self._alive[0] = False
+
     def _on_cache_scanned(self, result) -> None:
+        if self._dead or not self._alive[0]:
+            return
         self._cache_refresh.setEnabled(True)
         if isinstance(result, Exception):
             self._cache_status.setText(f"统计失败：{type(result).__name__}: {result}")
@@ -179,7 +196,8 @@ class TasksPage(QWidget):
         for key, label in self._cache_rows.items():
             stat = result.categories.get(key)
             label.setText(f"{format_size(stat.size)}（{stat.count} 个）" if stat else "—")
-        self._cache_status.setText("")
+        if self._clear_status_on_scan:
+            self._cache_status.setText("")
 
     def _confirm_clean(self) -> None:
         box = QMessageBox(self)
@@ -206,25 +224,41 @@ class TasksPage(QWidget):
         self._cache_clean.setEnabled(False)
         self._cache_status.setText("清理中…")
         worker = _CacheWorker("clean", self._output_dir(), protected)
+        worker.signals.setParent(self)
         self._cache_workers.add(worker)
-
-        def _done(result, w: _CacheWorker = worker) -> None:
-            self._cache_workers.discard(w)
-            self._on_cache_cleaned(result)
-
-        worker.signals.done.connect(_done)
+        worker.signals.done.connect(lambda res, w=worker: self._finish_clean_worker(w, res))
         QThreadPool.globalInstance().start(worker)
 
+    def _finish_clean_worker(self, worker: _CacheWorker, result) -> None:
+        self._cache_workers.discard(worker)
+        if self._dead or not self._alive[0]:
+            return
+        self._on_cache_cleaned(result)
+
     def _on_cache_cleaned(self, result) -> None:
+        if self._dead or not self._alive[0]:
+            return
         self._cache_clean.setEnabled(True)
         if isinstance(result, Exception):
             self._cache_status.setText(f"清理失败：{type(result).__name__}: {result}")
             return
-        self._cache_status.setText(
-            f"已清理 {result.removed_count} 个文件，释放 {format_size(result.removed_bytes)}"
-            + (f"，{len(result.skipped)} 个文件因占用/最近修改被跳过" if result.skipped else "")
-        )
-        self._refresh_cache()
+        parts = [f"已清理 {result.removed_count} 个文件，释放 {format_size(result.removed_bytes)}"]
+        if result.skipped:
+            parts.append(f"{len(result.skipped)} 个文件因占用/最近修改被跳过")
+        if result.failed:
+            parts.append(f"{len(result.failed)} 个文件清理失败")
+        self._cache_status.setText("，".join(parts))
+        self._refresh_cache(clear_status=False)
+
+    def _on_clear_finished(self) -> None:
+        self._tm.clear_finished()
+        alive_ids = {t.id for t in self._tm.tasks()}
+        for tid in list(self._items):
+            if tid not in alive_ids:
+                widget = self._items.pop(tid)
+                self._list_layout.removeWidget(widget)
+                widget.deleteLater()
+        self._refresh_counts()
 
     # ------------------------------------------------------------------
     def _add_item(self, task) -> None:

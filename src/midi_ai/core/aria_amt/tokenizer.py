@@ -173,8 +173,9 @@ class AmtTokenizer:
 
             if note_end_ms <= start_ms or note_start_ms >= end_ms:
                 continue
-            if note_start_ms < start_ms and pitch not in prev_toks:
-                prev_toks.append(pitch)
+            if note_start_ms < start_ms:
+                if pitch not in prev_toks:
+                    prev_toks.append(pitch)
                 if note_end_ms < end_ms:
                     on_off_notes.append(("off", pitch, rel_end_q, None))
             else:

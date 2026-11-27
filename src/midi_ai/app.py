@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 import threading
 
@@ -63,6 +64,11 @@ def build_application(argv: list[str] | None = None) -> QApplication:
     icon = _load_window_icon()
     if icon is not None:
         app.setWindowIcon(icon)
+    # 适度放宽分代 GC 阈值，减少加载大工程后高频 Gen2 全堆扫描带来的顿卡
+    try:
+        gc.set_threshold(2000, 15, 15)
+    except Exception:  # noqa: BLE001
+        pass
     return app
 
 
@@ -101,6 +107,11 @@ def _raise_window(window) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--render-worker" in args:
+        from .core.render_worker import main as render_worker_main  # noqa: PLC0415
+
+        worker_args = [a for a in args if a != "--render-worker"]
+        return render_worker_main(worker_args)
     if "--selftest" in args:
         from .selftest import run_selftest  # noqa: PLC0415
 
@@ -111,9 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_gui_selftest(args)
 
     patch_runtime_env()
-    setup_logging()
     _install_excepthook()
-    log.info("启动 %s v%s", APP_NAME, __version__)
 
     task_manager = None
     try:
@@ -130,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
             on_activate=lambda: _raise_window(window_holder.get("window")),
         )
         if not guard.start():
+            # 次实例不开启 RotatingFileHandler，避免弹窗停留期间持锁影响首实例日志轮转
+            setup_logging(log_to_file=False)
             log.info("检测到已有 %s 实例在运行（互斥量 %s），本次启动仅唤起既有窗口",
                      APP_NAME, APP_MUTEX_NAME)
             # ACTIVATE 已送达、既有主窗口已置前；再明确告知用户「软件已打开」，
@@ -139,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001 - 提示失败不能影响退出
                 log.debug("弹出「已在运行」提示失败", exc_info=True)
             return 0
+        setup_logging()
+        log.info("启动 %s v%s", APP_NAME, __version__)
         app._single_instance_guard = guard  # noqa: SLF001 - 挂住守卫生命周期
 
         state = AppState()
@@ -152,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         rc = app.exec()
         log.info("退出，返回码 %d", rc)
         return rc
-    except BaseException as exc:  # noqa: BLE001 - 启动失败必须留痕
+    except Exception as exc:  # noqa: BLE001 - 启动失败必须留痕
         log.exception("GUI 启动/运行失败：%s", exc)
         return 1
     finally:

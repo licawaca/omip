@@ -31,7 +31,7 @@ import shutil
 import time
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -93,7 +93,7 @@ from ...core.separation import (
 )
 from ...core.tasks import TaskConflict, TaskContext, TaskManager, TaskState
 from ...core.transcription import available_transcribers, get_transcriber
-from ...core.transcription_quality import note_stats
+from ...core.transcription_quality import note_summary
 from ...exceptions import TaskCancelled
 from ...logging_setup import get_logger
 from ..player import AudioPlayer, AudioSource
@@ -145,36 +145,58 @@ class _ProbeJob(QRunnable):
     会随着对象析构一起丢失，界面永远收不到结果。
     """
 
-    def __init__(self, path: str, signals: _ProbeSignals, buckets: int = 800):
+    def __init__(self, path: str, signals: _ProbeSignals, buckets: int = 800, alive: list[bool] | None = None):
         super().__init__()
         self.path = path
         self.buckets = buckets
         self.signals = signals
+        self.alive = alive
 
     def run(self) -> None:  # noqa: D401
+        if self.alive is not None and not self.alive[0]:
+            return
         try:
             info = probe_audio(self.path)
         except Exception as exc:  # noqa: BLE001 - 交给 GUI 提示
-            self.signals.failed.emit(self.path, str(exc))
+            if self.alive is None or self.alive[0]:
+                try:
+                    self.signals.failed.emit(self.path, str(exc))
+                except RuntimeError:
+                    pass
             return
-        self.signals.ready.emit(self.path, info)
+        if self.alive is None or self.alive[0]:
+            try:
+                self.signals.ready.emit(self.path, info)
+            except RuntimeError:
+                pass
 
 
 class _BpmJob(QRunnable):
     """BPM 估算任务：librosa 节拍跟踪，几十毫秒到数秒，必须离开主线程。"""
 
-    def __init__(self, path: str, signals: _ProbeSignals):
+    def __init__(self, path: str, signals: _ProbeSignals, alive: list[bool] | None = None):
         super().__init__()
         self.path = path
         self.signals = signals
+        self.alive = alive
 
     def run(self) -> None:  # noqa: D401
+        if self.alive is not None and not self.alive[0]:
+            return
         try:
             estimate = detect_bpm(self.path)
         except Exception as exc:  # noqa: BLE001 - 估算失败不影响其它功能
-            self.signals.failed.emit(self.path, str(exc))
+            if self.alive is None or self.alive[0]:
+                try:
+                    self.signals.failed.emit(self.path, str(exc))
+                except RuntimeError:
+                    pass
             return
-        self.signals.ready.emit(self.path, estimate)
+        if self.alive is None or self.alive[0]:
+            try:
+                self.signals.ready.emit(self.path, estimate)
+            except RuntimeError:
+                pass
 
 
 class WorkspacePage(QWidget):
@@ -234,6 +256,7 @@ class WorkspacePage(QWidget):
         # set_playing_sources 预解析出的刷新目标（("wave",) / ("stem", key, dur)），
         # 供 30 FPS 的 set_playhead 热路径使用。
         self._playing_targets: list[tuple] = []
+        self._playing_result_id: str = ""
         # 顶部播放栏是否拥有当前播放：分轨试听时为 False，
         # 顶部键保持「▶ 播放」且进度条不作为分轨控制器。
         self._transport_owns = False
@@ -255,9 +278,12 @@ class WorkspacePage(QWidget):
         # 后台线程池：导入探测与 BPM 估算拆分独立池，避免 librosa 冷加载阻塞快速重导入
         self._probe_pool = QThreadPool(self)
         self._probe_pool.setMaxThreadCount(2)
+        self._probe_pool.setThreadPriority(QThread.Priority.LowPriority)
         self._bpm_pool = QThreadPool(self)
         self._bpm_pool.setMaxThreadCount(1)
+        self._bpm_pool.setThreadPriority(QThread.Priority.LowPriority)
         self._import_generation = 0
+        self._cleared_generation = 0
         self._pending_imports = 0
         # 每个导入路径属于哪一批：旧批次的结果回来后只入状态、不抢选中项
         self._import_gen_by_path: dict[str, int] = {}
@@ -270,8 +296,14 @@ class WorkspacePage(QWidget):
         self._bpm_signals = _ProbeSignals(self)
         self._bpm_signals.ready.connect(self._on_bpm_ready)
         self._bpm_signals.failed.connect(self._on_bpm_failed)
-        # 当前大波形显示的目标指纹（用于去重，避免每次播放位置刷新都重算）
+        # 当前大波形显示的目标指纹与结果摘要缓存（避免每次进度刷新重算 O(N) / 击穿双缓存）
         self._wave_target: tuple[str, ...] = ("empty",)
+        self._last_wave_peaks_sig: tuple | None = None
+        self._summary_cache: tuple[MidiProject, int, dict] | None = None
+        self._last_running_stems: tuple[int, frozenset[str]] | None = None
+        alive = [True]
+        self._alive = alive
+        self.destroyed.connect(lambda *_a, a=alive: a.__setitem__(0, False))
 
         # ── 顶部：全局播放与混音控制栏 ──
         self._transport = TransportBar(player, self)
@@ -562,8 +594,10 @@ class WorkspacePage(QWidget):
             if not p.exists():
                 self._toast("导入失败", f"{p.name}\n文件不存在")
                 continue
-            if self._norm_path(p) in existing:
+            norm = self._norm_path(p)
+            if norm in existing or norm in self._import_gen_by_path:
                 continue
+            existing.add(norm)
             todo.append(str(p))
         if not todo:
             return
@@ -573,11 +607,15 @@ class WorkspacePage(QWidget):
         self._panel.set_status(f"正在导入 {len(todo)} 个文件…", "muted")
         for path in todo:
             self._import_gen_by_path[self._norm_path(path)] = generation
-            self._probe_pool.start(_ProbeJob(path, self._probe_signals))
+            self._probe_pool.start(_ProbeJob(path, self._probe_signals, alive=self._alive))
 
     def _on_probe_ready(self, path: str, info: AudioInfo) -> None:
-        generation = self._import_gen_by_path.pop(self._norm_path(path), self._import_generation)
+        if not self._alive[0]:
+            return
+        generation = self._import_gen_by_path.pop(self._norm_path(path), None)
         self._pending_imports = max(0, self._pending_imports - 1)
+        if generation is None or generation <= self._cleared_generation:
+            return
         item = self._state.add_file(info)
         # 导入即后台算波形并预热播放缓存（MP3/M4A 提前解码，点击秒开不卡主线程）
         self._wave_loader.load(item.path)
@@ -588,9 +626,12 @@ class WorkspacePage(QWidget):
         if self._pending_imports == 0:
             self._panel.set_status(f"已导入 {item.name}", "muted")
         # 稍微错开 450ms 再启动 BPM 估算，让波形与播放预解码先秒级完成，避免 librosa 冷导入抢锁卡顿
+        alive = self._alive
         QTimer.singleShot(
             450,
-            lambda it=item: self._request_bpm_estimate(it) if it in self._state.files else None,
+            lambda it=item, a=alive: self._request_bpm_estimate(it)
+            if (a[0] and it in self._state.files)
+            else None,
         )
 
     def _on_probe_failed(self, path: str, error: str) -> None:
@@ -613,11 +654,11 @@ class WorkspacePage(QWidget):
         if self._norm_path(item.path) in self._bpm_inflight:
             return
         self._bpm_inflight.add(self._norm_path(item.path))
-        self._bpm_pool.start(_BpmJob(str(item.path), self._bpm_signals))
+        self._bpm_pool.start(_BpmJob(str(item.path), self._bpm_signals, alive=self._alive))
 
     def _on_bpm_ready(self, path: str, estimate: BpmEstimate) -> None:
         self._bpm_inflight.discard(self._norm_path(path))
-        item, index = self._item_by_path(path)
+        item, _index = self._item_by_path(path)
         if item is None:
             return
         if item.bpm_user is not None:
@@ -626,9 +667,6 @@ class WorkspacePage(QWidget):
         item.bpm_confidence = float(estimate.confidence)
         item.bpm_alternatives = list(estimate.alternatives)
         item.bpm_method = estimate.method
-        if index == self._active_index:
-            self._update_file_bar()
-        self._state.file_changed.emit(index)
 
     def _on_bpm_failed(self, path: str, error: str) -> None:
         self._bpm_inflight.discard(self._norm_path(path))
@@ -644,6 +682,10 @@ class WorkspacePage(QWidget):
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_wave_view()
 
     def dropEvent(self, event) -> None:  # noqa: N802
         raw_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
@@ -680,9 +722,26 @@ class WorkspacePage(QWidget):
         if not force and index == self._active_index:
             return
         if not (0 <= index < len(self._state.files)):
+            self._active_index = -1
+            self._last_running_stems = None
+            self._stop_playback()
+            self._release_active_media()
+            self._transport.set_play_ready(False)
+            self._panel.set_active_index(-1)
+            self._clear_preview()
+            self._panel.set_stems([])
+            self._wave.clear()
+            self._wave_target = ("empty",)
+            self._last_wave_peaks_sig = None
+            self._sync_separation_ui()
+            self._sync_transcribe_ui()
+            self._update_file_bar()
+            self._update_timeline_total()
+            self._update_status()
             return
         previous = self._active_index
         self._active_index = index
+        self._last_running_stems = None
         if previous != index:
             # 播放状态属于上一首歌：切歌时停掉，避免播放器还在放别的歌而
             # 界面已经切到新歌（进度条 / 波形 / 卷帘会一起串台）。
@@ -693,10 +752,10 @@ class WorkspacePage(QWidget):
         valid_engines = {k for k, _ in available_transcribers()}
         if item is not None and item.selected_engine not in valid_engines:
             item.selected_engine = "transkun"
-        self._transport.set_engine(item.selected_engine if item else "transkun")
-        self._transport.set_play_ready(item is not None)
         # 先更新 _active 再重建，保证轨道状态按当前文件读取
         self._panel.set_active_index(index)
+        self._transport.set_engine(item.selected_engine if item else "transkun")
+        self._transport.set_play_ready(item is not None)
         # 预览必须按当前歌曲重新加载：有结果就显示自己的，没有就清空。
         self._load_song_preview(index)
         self._panel.set_stems(item.stems if item else [])
@@ -815,7 +874,7 @@ class WorkspacePage(QWidget):
             else f"分离：{STEM_DISPLAY.get(result.source, result.source)}"
         )
         variant = "原始模型输出" if result.is_raw else "后处理"
-        stats = note_stats(result.project)
+        stats = self._result_summary(result.project)
         self._result_info.set_full_text(
             f"{engine_label(result.engine)} · {source} · {variant} · "
             f"{stats['notes']} 音符 · 音高 {stats['pitch_min']}-{stats['pitch_max']} · "
@@ -878,39 +937,67 @@ class WorkspacePage(QWidget):
         self._wave_view_key = key
         self._wave.set_view(start, sec_per_px)
 
+    def _result_summary(self, project: MidiProject) -> dict:
+        if (
+            self._summary_cache is not None
+            and self._summary_cache[0] is project
+            and self._summary_cache[1] == project.note_count
+        ):
+            return self._summary_cache[2]
+        summary = note_summary(project)
+        self._summary_cache = (project, project.note_count, summary)
+        return summary
+
+    @staticmethod
+    def _set_label_if_changed(label: QLabel, text: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+
+    def _update_task_status_labels(self) -> None:
+        """轻量刷新任务进度与状态两项文案（供高频 task_updated 热路径使用）。"""
+        task = self._active_task(self._active_index)
+        if task is None:
+            self._set_label_if_changed(self._st_progress, "进度 —")
+            self._set_label_if_changed(self._st_task, "状态 空闲")
+        else:
+            pct = "" if task.progress < 0 else f"{int(task.progress * 100)}%"
+            self._set_label_if_changed(self._st_progress, f"进度 {pct or '—'}")
+            self._set_label_if_changed(self._st_task, f"状态 {task.state.value}")
+
     def _update_status(self) -> None:
         item = self._active_item()
         result = self._selected_result(self._active_index) if item is not None else None
         if item is None:
-            self._st_instruments.setText("乐器 0")
-            self._st_notes.setText("音符 0")
-            self._st_model.setText("模型 —")
-            self._st_range.setText("音域 —")
-            self._st_duration.setText("时长 0.00s")
+            self._set_label_if_changed(self._st_instruments, "乐器 0")
+            self._set_label_if_changed(self._st_notes, "音符 0")
+            self._set_label_if_changed(self._st_model, "模型 —")
+            self._set_label_if_changed(self._st_range, "音域 —")
+            self._set_label_if_changed(self._st_duration, "时长 0.00s")
         else:
-            self._st_instruments.setText(
-                f"乐器 {result.project.track_count if result else 0}"
+            self._set_label_if_changed(
+                self._st_instruments,
+                f"乐器 {result.project.track_count if result else 0}",
             )
-            self._st_notes.setText(f"音符 {result.project.note_count if result else 0}")
-            self._st_model.setText(f"模型 {engine_label(item.selected_engine)}")
+            self._set_label_if_changed(
+                self._st_notes,
+                f"音符 {result.project.note_count if result else 0}",
+            )
+            self._set_label_if_changed(
+                self._st_model, f"模型 {engine_label(item.selected_engine)}"
+            )
             if result is not None:
-                stats = note_stats(result.project)
-                self._st_range.setText(
-                    f"音域 {stats['pitch_min']}-{stats['pitch_max']}"
+                stats = self._result_summary(result.project)
+                self._set_label_if_changed(
+                    self._st_range,
+                    f"音域 {stats['pitch_min']}-{stats['pitch_max']}",
                 )
             else:
-                self._st_range.setText("音域 —")
-            self._st_duration.setText(
-                f"时长 {item.info.duration:.2f}s" if item.info else "时长 0.00s"
+                self._set_label_if_changed(self._st_range, "音域 —")
+            self._set_label_if_changed(
+                self._st_duration,
+                f"时长 {item.info.duration:.2f}s" if item.info else "时长 0.00s",
             )
-        task = self._active_task(self._active_index)
-        if task is None:
-            self._st_progress.setText("进度 —")
-            self._st_task.setText("状态 空闲")
-        else:
-            pct = "" if task.progress < 0 else f"{int(task.progress * 100)}%"
-            self._st_progress.setText(f"进度 {pct or '—'}")
-            self._st_task.setText(f"状态 {task.state.value}")
+        self._update_task_status_labels()
 
     def _active_task(self, index: int):
         for tid, idx in self._task_index.items():
@@ -1025,8 +1112,15 @@ class WorkspacePage(QWidget):
             else:
                 ready.append((cached, weight))
         if ready:
-            self._wave.set_peaks(self._combine_peaks(ready))
+            sig = (spec, tuple((id(p), round(float(w), 4)) for p, w in ready))
+            if sig != self._last_wave_peaks_sig or self._wave.peaks() is None:
+                self._last_wave_peaks_sig = sig
+                if len(ready) == 1 and abs(float(ready[0][1]) - 1.0) < 1e-6:
+                    self._wave.set_peaks(ready[0][0])
+                else:
+                    self._wave.set_peaks(self._combine_peaks(ready))
         elif not pending:
+            self._last_wave_peaks_sig = None
             self._wave.clear()
         self._update_wave_target_label(item, spec, pending)
 
@@ -1036,6 +1130,13 @@ class WorkspacePage(QWidget):
                 self._panel.set_stem_waveform(stem.key, p)
             else:
                 self._wave_loader.load(stem.path)
+
+    @property
+    def _dead(self) -> bool:
+        return not self._alive[0]
+
+    def _on_destroyed(self, *_args) -> None:
+        self._alive[0] = False
 
     def _update_wave_target_label(
         self, item: ImportedFile, spec: tuple[str, ...], pending: bool
@@ -1138,6 +1239,12 @@ class WorkspacePage(QWidget):
             return
         item = self._state.files[self._active_index]
         item.selected_result_id = result_id
+        if (
+            self._play_mode in ("midi", "mix")
+            and self._playing_index == self._active_index
+            and self._playing_result_id != result_id
+        ):
+            self._stop_playback()
         if not result_id:
             self._clear_preview()
             self._update_timeline_total()
@@ -1382,6 +1489,9 @@ class WorkspacePage(QWidget):
         if not self._confirm_operation_start():
             self._panel.set_status("已取消转写", "muted")
             return
+        index = self._state.index_of(item)
+        if index < 0:
+            return
 
         # 3) 提交：任务层原子检查，重复提交直接抛 TaskConflict
         try:
@@ -1458,6 +1568,9 @@ class WorkspacePage(QWidget):
         # 每次提交前必弹卡顿提醒（确定才执行，取消直接返回）
         if not self._confirm_operation_start():
             self._panel.set_status("已取消分离", "muted")
+            return
+        index = self._state.index_of(item)
+        if index < 0:
             return
 
         # 若播放器正持有该歌曲旧分轨的文件句柄（播放中、暂停态或播完停在末尾），
@@ -1693,7 +1806,6 @@ class WorkspacePage(QWidget):
         def _task(ctx: TaskContext):
             device = self._resolve_device()
             task_id = getattr(getattr(ctx, "task", None), "id", "") or "task"
-            index = self._state.files.index(item) if item in self._state.files else -1
 
             # 1) 需要分离但未分离 → 先分离
             if source != "original" and not item.stems:
@@ -1715,8 +1827,9 @@ class WorkspacePage(QWidget):
                     before_write=_release_before_write,
                 )
                 item.stems = stems
-                if index >= 0:
-                    self._state.file_changed.emit(index)
+                cur_idx = self._state.index_of(item)
+                if cur_idx >= 0:
+                    self._state.file_changed.emit(cur_idx)
 
             src = item.source_path_for(source)
             ctx.set_stage("解码音频")
@@ -1884,13 +1997,16 @@ class WorkspacePage(QWidget):
         if task is None:
             return
         if task.kind == "transcribe":
-            self._update_stem_statuses(index)
+            running_key = (index, frozenset(self._active_transcribe_sources(index)))
+            if running_key != self._last_running_stems:
+                self._last_running_stems = running_key
+                self._update_stem_statuses(index)
             if index == self._active_index:
                 self._sync_transcribe_ui()
         if index != self._active_index:
             # 后台歌曲的进度只进任务页 / 状态栏，不能把「分离中 12/40 段」
             # 写到当前选中歌曲的面板里，否则看起来像当前歌在分离。
-            self._update_status()
+            self._update_task_status_labels()
             return
         if task.kind == "separate":
             self._sync_separation_ui()
@@ -1901,7 +2017,7 @@ class WorkspacePage(QWidget):
             self._panel.set_status(text, "muted")
         elif task.state == TaskState.FAILED:
             self._panel.set_status(task.error, "danger")
-        self._update_status()
+        self._update_task_status_labels()
 
     def _on_task_finished(self, task_id: str) -> None:
         task = self._tm.get(task_id)
@@ -1911,9 +2027,12 @@ class WorkspacePage(QWidget):
             return
         item, index = self._resolve_task(task_id)
         if item is None or index < 0:
-            # 歌曲已被移除：只清索引，不再碰界面
+            # 歌曲已被移除：清理索引并同步刷新当前可见面板状态
             self._task_index.pop(task_id, None)
             self._task_items.pop(task_id, None)
+            self._sync_separation_ui()
+            self._sync_transcribe_ui()
+            self._update_status()
             return
         if task.kind == "transcribe" and task.state == TaskState.DONE:
             result = task.result or {}
@@ -1984,6 +2103,7 @@ class WorkspacePage(QWidget):
             item.selected_source = recommended_transcribe_source(item.stems)
             for stem_obj in item.stems:
                 self._wave_loader.forget(stem_obj.path)
+            self._last_wave_peaks_sig = None
             if index == self._active_index:
                 sep_model = str(
                     (task.meta or {}).get("sep_model") or self._separation_model_key()
@@ -2029,6 +2149,7 @@ class WorkspacePage(QWidget):
                 item.transcription_task_ids.pop(source, None)
         self._task_index.pop(task.id, None)
         self._task_items.pop(task.id, None)
+        self._last_running_stems = None
         index = self._state.index_of(item)
         if index == self._active_index:
             self._sync_separation_ui()
@@ -2040,9 +2161,6 @@ class WorkspacePage(QWidget):
                 self._panel.set_status(task.error or "任务失败", "danger")
             elif state == TaskState.CANCELLED:
                 self._panel.set_status("任务已取消", "warning")
-        # 模型已在 TaskManager 的 unload_after_task 中释放（含 CUDA empty_cache）；
-        # 这里再收一次任务运行期产生的临时对象，避免长时间多任务后内存单调增长。
-        gc.collect()
 
     # ------------------------------------------------------------------
     # 结果与预览
@@ -2167,7 +2285,11 @@ class WorkspacePage(QWidget):
         # 切换试听结果时把**真实播放时钟**也带回起点：否则播放中的
         # positionChanged 会立刻把卷帘指针推回旧位置，界面与声音不同步。
         self._wave.set_playhead_seconds(0.0)
-        if self._player.has_media:
+        if (
+            self._player.has_media
+            and (self._playing_index is None or self._playing_index == self._roll_index)
+            and self._play_mode in ("midi", "mix", "none")
+        ):
             self.seekAudioRequested.emit(0.0)
         self._track_paths = self._build_track_paths(result)
         source = (
@@ -2195,27 +2317,30 @@ class WorkspacePage(QWidget):
         if result is None:
             self._toast("没有可导出的 MIDI", "请先完成转写。")
             return
+        item = self._state.files[index] if 0 <= index < len(self._state.files) else None
+        if item is not None and item.tempo_override is not None:
+            tempo = float(item.tempo_override)
+        elif index == self._active_index and self._bpm.spin_box().isEnabled():
+            tempo = float(self._bpm.value())
+        else:
+            tempo = float(result.project.tempo or 120.0)
         default = str(self._output_dir() / result.midi_path.name)
         path, _ = QFileDialog.getSaveFileName(self, "导出 MIDI", default, "MIDI 文件 (*.mid)")
         if not path:
             return
+        target = pathlib.Path(path)
+        if target.suffix.lower() not in (".mid", ".midi"):
+            target = target.with_suffix(".mid")
         try:
-            item = self._state.files[index] if 0 <= index < len(self._state.files) else None
-            if item is not None and item.tempo_override is not None:
-                tempo = float(item.tempo_override)
-            elif index == self._active_index and self._bpm.spin_box().isEnabled():
-                tempo = float(self._bpm.value())
-            else:
-                tempo = float(result.project.tempo or 120.0)
-            if abs(tempo - float(result.project.tempo)) > 0.5:
+            if abs(tempo - float(result.project.tempo or 120.0)) > 1e-6:
                 project = dataclasses.replace(result.project, tempo=tempo)
             else:
                 project = result.project
-            export_midi(project, path)
+            export_midi(project, target)
         except Exception as exc:
             self._toast("导出失败", str(exc))
             return
-        self._toast("导出完成", path)
+        self._toast("导出完成", str(target))
 
     def _download_stem(self, index: int, key: str) -> None:
         if not (0 <= index < len(self._state.files)):
@@ -2308,6 +2433,7 @@ class WorkspacePage(QWidget):
         seconds = max(0.0, min(1.0, float(fraction))) * total
         self._roll.set_position_manual(seconds)
         self._wave.set_playhead_seconds(seconds)
+        self._sync_wave_view()
 
     def _play(self, index: int, kind: str) -> None:
         """``kind``: original=只播原曲 / midi=只播 MIDI / both=原曲+MIDI 混合。"""
@@ -2337,13 +2463,13 @@ class WorkspacePage(QWidget):
         """
         if not (0 <= index < len(self._state.files)):
             return
-        if (
-            self._play_mode == "original"
-            and self._playing_index == index
-            and self._player.play_intent
-        ):
-            self._player.pause()
-            return
+        if self._play_mode == "original" and self._playing_index == index:
+            if self._player.play_intent:
+                self._player.pause()
+                return
+            if self._player.has_media:
+                self._player.play()
+                return
         item = self._state.files[index]
         sources = [AudioSource(str(item.path), "original", label=item.name)]
         self._emit_play(sources, index, "original", transport_owns=False)
@@ -2355,12 +2481,14 @@ class WorkspacePage(QWidget):
         if item is None or result is None:
             return []
         sources: list[AudioSource] = []
-        # 每次按当前结果重建路径，避免切换结果后沿用旧结果的渲染音频
-        paths = self._build_track_paths(result)
         tracks = result.project.tracks
         for i, track in enumerate(tracks):
             key = track.name or f"track{i}"
-            path = paths.get(key) or str(result.render_path)
+            path = (
+                str(result.track_render_paths[i])
+                if i < len(result.track_render_paths)
+                else str(result.render_path)
+            )
             if not pathlib.Path(path).exists():
                 continue
             state = self._panel.track_state(key, index)
@@ -2385,6 +2513,8 @@ class WorkspacePage(QWidget):
         """同步工作台播放状态（不发出任何信号）。"""
         self._playing_index = index
         self._play_mode = mode
+        res = self._selected_result(index) if mode in ("midi", "mix") else None
+        self._playing_result_id = res.result_id if res is not None else ""
         # 顶部主播放键接管本次播放：只有「原曲 + MIDI」混音为 True（顶部键
         # 原地暂停 / 继续）；原曲单播 / 单条音轨独播为 False；「全部已勾选音轨
         # 混音」也为 True（顶部显示 ⏸，但点击顶部键会让位给原曲 + MIDI）。
@@ -2445,12 +2575,14 @@ class WorkspacePage(QWidget):
                 return
             self._play_mode = "none"
             self._playing_index = None
+            self._playing_result_id = ""
             self._playing_sources = []
             self._playing_targets = []
             self._transport_owns = False
             self._transport.set_preview_mode(False)
             self._transport.set_stem_preview(False)
             self._panel.set_active_stem("")
+            self._wave.set_progress_seconds(-1.0)
             if 0 <= self._active_index < len(self._state.files):
                 self._apply_cached_waveforms(self._active_index)
         self._starting_playback = False
@@ -2460,24 +2592,22 @@ class WorkspacePage(QWidget):
                    transport_owns: bool = True) -> None:
         self._begin_play(sources, index, mode, transport_owns)
         self._starting_playback = True
-        self.playAudioRequested.emit(sources, index)
+        try:
+            self.playAudioRequested.emit(sources, index)
+        finally:
+            if not self._player.play_intent:
+                self._starting_playback = False
 
     def _emit_play_from(self, sources: list[AudioSource], index: int,
                         mode: str, seconds: float,
                         transport_owns: bool = False) -> None:
-        """从指定时间开始播放（波形点击 / 进度条定位）。
-
-        关键：先同步工作台播放状态（``_play_mode`` / ``_playing_index`` /
-        文件上的 ``play_mode``），再定位。否则顶部「暂停」会因为
-        ``_play_mode == "none"`` 落穿到 ``_play(active, "both")``，把进度归零
-        并切回「原曲 + MIDI」混合模式。
-
-        走 ``playFromRequested``（而不是 ``playAudioRequested`` + seek）：
-        主窗口会一次性 ``set_sources`` + ``seek`` + ``play``，与旧契约一致。
-        """
         self._begin_play(sources, index, mode, transport_owns)
         self._starting_playback = True
-        self.playFromRequested.emit(sources, index, seconds)
+        try:
+            self.playFromRequested.emit(sources, index, seconds)
+        finally:
+            if not self._player.play_intent:
+                self._starting_playback = False
 
     def _build_stem_sources(self, index: int) -> list[AudioSource]:
         item = self._state.files[index] if 0 <= index < len(self._state.files) else None
@@ -2523,24 +2653,31 @@ class WorkspacePage(QWidget):
         playing_keys = [
             s.key for s in self._playing_sources if s.role == "stem"
         ]
-        same_target_playing = (
+        same_target = (
             self._play_mode == "stem"
             and self._playing_index == index
-            and self._player.play_intent
         )
 
         if key in item.selected_stems:
             # 规则 2：已勾选 → 全部已勾选轨同步混音。
-            if same_target_playing and playing_keys == checked_keys:
-                self._player.pause()
-                return
+            if same_target and playing_keys == checked_keys:
+                if self._player.play_intent:
+                    self._player.pause()
+                    return
+                if self._player.has_media:
+                    self._player.play()
+                    return
             self._play_stems(index, transport_owns=True)
             return
 
         # 规则 1：未勾选 → 只独播该轨，不动复选框。
-        if same_target_playing and playing_keys == [key]:
-            self._player.pause()
-            return
+        if same_target and playing_keys == [key]:
+            if self._player.play_intent:
+                self._player.pause()
+                return
+            if self._player.has_media:
+                self._player.play()
+                return
         state = self._panel.stem_state(key, index)
         sources = [
             AudioSource(
@@ -2621,6 +2758,7 @@ class WorkspacePage(QWidget):
         previous = self._playing_index
         self._play_mode = "none"
         self._playing_index = None
+        self._playing_result_id = ""
         self._playing_sources = []
         self._playing_targets = []
         self._transport_owns = False
@@ -2630,6 +2768,7 @@ class WorkspacePage(QWidget):
             self._state.files[previous].play_mode = "none"
             self._state.files[previous].active_stem = ""
         self._panel.set_active_stem("")
+        self._wave.set_progress_seconds(-1.0)
         self._panel.reset_playheads()
         self._sync_row_play_buttons()
         self.stopAudioRequested.emit()
@@ -2645,6 +2784,10 @@ class WorkspacePage(QWidget):
         QPixmap 缓存和 QMediaPlayer 解码器一直留在内存里，表现为「用着用着卡」。
         这里在删文件之前主动清空并强制 GC。
         """
+        self._import_generation += 1
+        self._cleared_generation = self._import_generation
+        self._import_gen_by_path.clear()
+        self._pending_imports = 0
         try:
             self._wave_loader.forget_all()
         except Exception:  # noqa: BLE001 - 清理失败不能阻断导入
@@ -2662,17 +2805,22 @@ class WorkspacePage(QWidget):
             stem_clear = getattr(row.get("wave"), "clear_cache", None)
             if callable(stem_clear):
                 stem_clear()
+        self._wave_target = ("empty",)
+        self._last_wave_peaks_sig = None
+        self._summary_cache = None
+        self._last_running_stems = None
         self._panel.reset_playheads()
+        self._wave.set_progress_seconds(-1.0)
         self._playing_sources = []
         self._playing_targets = []
         self._play_mode = "none"
         self._playing_index = None
+        self._playing_result_id = ""
         self._transport_owns = False
         self._transport.set_preview_mode(False)
         self._transport.set_stem_preview(False)
         self._sync_row_play_buttons()
         self.mediaReleaseRequested.emit()
-        gc.collect()
 
     def _release_active_media(self) -> None:
         """切歌 / 停止试听：把不再使用的媒体源交回主窗口释放。"""
@@ -2862,10 +3010,10 @@ class WorkspacePage(QWidget):
         """拖动卷帘进度条 / 点击卷帘定位。
 
         需求 4：停止 / 暂停状态下只移动播放头，绝不自动开始播放；
-        原本就在播放时才在定位后继续播放。
+        原本就在播放或已暂停持媒时定位后保留播放态。
         """
         frac = max(0.0, min(1.0, frac))
-        total = self._roll_total or self._roll._canvas.total_seconds()
+        total = self._tl_total or self._roll._canvas.total_seconds()
         if total <= 0:
             return
         seconds = frac * total
@@ -2873,21 +3021,18 @@ class WorkspacePage(QWidget):
             self.seekAudioRequested.emit(seconds)
         self._roll.set_position_manual(seconds)
         self._wave.set_playhead_seconds(seconds)
+        self._sync_wave_view()
 
     def _is_playing_path(self, path: str | pathlib.Path) -> bool:
         target = self._norm_path(path)
         return any(self._norm_path(s.path) == target for s in self._playing_sources)
 
     def _on_wave_seek(self, seconds: float) -> None:
-        """点击大波形任意位置：定位到该时间。
-
-        需求 4：停止 / 暂停状态下只移动播放头，绝不自动开始播放；
-        原本就在播放时定位后继续播放（不切源）。
-        """
+        """点击大波形任意位置：定位到该时间。"""
         item = self._active_item()
         if item is None:
             return
-        total = self._roll._canvas.total_seconds() or (
+        total = self._tl_total or self._roll._canvas.total_seconds() or (
             item.info.duration if item.info else 0.0
         )
         seconds = max(0.0, min(seconds, total if total > 0 else seconds))
@@ -2896,6 +3041,7 @@ class WorkspacePage(QWidget):
             self.seekAudioRequested.emit(seconds)
         self._roll.set_position_manual(seconds)
         self._wave.set_playhead_seconds(seconds)
+        self._sync_wave_view()
 
     def _target_mode(self, sources: list[AudioSource]) -> str:
         """按源角色推断播放模式（与 ``_current_target_sources`` 对应）。"""

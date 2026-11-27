@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
+import sys
 import time
 from dataclasses import dataclass, field
 
@@ -45,7 +47,7 @@ CATEGORIES: tuple[CacheCategory, ...] = (
     ),
     CacheCategory(
         "render", "MIDI 试听 WAV", "output",
-        ("**/*_preview*.wav", "**/*.f32.tmp", "**/*.wav.tmp"),
+        ("**/*_preview*.wav", "**/*.f32.tmp", "**/*.wav.tmp", "**/*.sanitized.mid"),
         "MIDI 软件合成试听音频，可重新渲染",
     ),
     CacheCategory(
@@ -120,13 +122,13 @@ def scan_cache(output_dir: str | pathlib.Path | None = None) -> CacheReport:
     """扫描白名单缓存，返回分类统计与文件清单（不删除任何东西）。"""
     bases = _base_dirs(output_dir)
     report = CacheReport()
+    seen: set[pathlib.Path] = set()
     for category in CATEGORIES:
         stat = CategoryStat(category.key, category.label)
         base = bases.get(category.base)
         if base is None or not base.exists():
             report.categories[category.key] = stat
             continue
-        seen: set[pathlib.Path] = set()
         for pattern in category.patterns:
             try:
                 matches = base.glob(pattern)
@@ -153,8 +155,56 @@ def scan_cache(output_dir: str | pathlib.Path | None = None) -> CacheReport:
     return report
 
 
-def _is_in_use(path: pathlib.Path) -> bool:
-    """尝试以读写方式打开，失败视为正在被占用。"""
+def _norm_resolved(path: str | pathlib.Path) -> str:
+    try:
+        resolved = str(pathlib.Path(path).resolve())
+    except OSError:
+        resolved = str(path)
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _active_log_files() -> set[str]:
+    paths: set[str] = set()
+    loggers: list[logging.Logger] = [logging.getLogger()]
+    for obj in logging.Logger.manager.loggerDict.values():
+        if isinstance(obj, logging.Logger):
+            loggers.append(obj)
+    for lgr in loggers:
+        for h in getattr(lgr, "handlers", ()):
+            base = getattr(h, "baseFilename", None)
+            if base:
+                paths.add(_norm_resolved(base))
+    return paths
+
+
+def _is_in_use(path: pathlib.Path, active_logs: set[str] | None = None) -> bool:
+    """检测文件是否正在被当前进程或外部进程占用。"""
+    if active_logs is not None and _norm_resolved(path) in active_logs:
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes  # noqa: PLC0415
+            from ctypes import wintypes  # noqa: PLC0415
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            ]
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = wintypes.BOOL
+            # GENERIC_READ | GENERIC_WRITE, dwShareMode=0 (独占探测), OPEN_EXISTING
+            handle = k32.CreateFileW(str(path), 0xC0000000, 0, None, 3, 0x80, None)
+            invalid = ctypes.c_void_p(-1).value
+            if handle is None or handle == invalid:
+                return True
+            k32.CloseHandle(handle)
+            return False
+        except OSError:
+            return True
+        except Exception:  # noqa: BLE001
+            pass
     try:
         fd = os.open(str(path), os.O_RDWR)
     except OSError:
@@ -164,6 +214,16 @@ def _is_in_use(path: pathlib.Path) -> bool:
     except OSError:
         pass
     return False
+
+
+def _is_under_any(resolved: str, roots: set[str]) -> bool:
+    if resolved in roots:
+        return True
+    return any(
+        resolved.startswith(r.rstrip(os.sep) + os.sep)
+        for r in roots
+        if r
+    )
 
 
 def clean_cache(
@@ -180,31 +240,33 @@ def clean_cache(
     report = CleanReport()
     wanted = set(categories) if categories else None
     protected = {
-        os.path.normcase(os.path.normpath(str(pathlib.Path(p).resolve())))
+        _norm_resolved(p)
         for p in (protected_paths or [])
         if p
     }
+    active_logs = _active_log_files()
     now = time.time()
 
     for key, path, _size in scan_cache(output_dir).items:
         if wanted is not None and key not in wanted:
             continue
-        try:
-            resolved = os.path.normcase(os.path.normpath(str(path.resolve())))
-        except OSError:
-            resolved = os.path.normcase(os.path.normpath(str(path)))
-        if resolved in protected or is_registered(path):
+        resolved = _norm_resolved(path)
+        if _is_under_any(resolved, protected) or is_registered(path):
             report.skipped.append((str(path), "正在使用（in_use 登记）"))
             continue
         try:
-            if now - path.stat().st_mtime < min_age_seconds:
+            st = path.stat()
+            if now - st.st_mtime < min_age_seconds:
                 report.skipped.append((str(path), "最近修改"))
                 continue
-            if _is_in_use(path):
+            if _is_in_use(path, active_logs):
                 report.skipped.append((str(path), "文件被占用"))
                 continue
-            size = path.stat().st_size
+            size = st.st_size
             path.unlink()
+        except PermissionError as exc:
+            report.skipped.append((str(path), f"文件被占用（{exc.strerror or 'PermissionError'}）"))
+            continue
         except OSError as exc:
             report.failed.append((str(path), f"{type(exc).__name__}: {exc}"))
             continue
@@ -212,8 +274,8 @@ def clean_cache(
         report.removed_count += 1
         report.by_category[key] = report.by_category.get(key, 0) + size
 
-    # 清理后顺手移除空目录（仅限白名单目录内）
-    _prune_empty_dirs(output_dir)
+    # 清理后顺手移除空目录（仅限本次清理涉及的白名单目录内）
+    _prune_empty_dirs(output_dir, wanted=wanted, protected=protected)
     log.info(
         "缓存清理完成：删除 %d 个文件，释放 %s，失败 %d，跳过 %d（当前 in_use 登记 %d 项）",
         report.removed_count, format_size(report.removed_bytes), len(report.failed),
@@ -222,17 +284,39 @@ def clean_cache(
     return report
 
 
-def _prune_empty_dirs(output_dir: str | pathlib.Path | None = None) -> None:
+def _prune_empty_dirs(
+    output_dir: str | pathlib.Path | None = None,
+    *,
+    wanted: set[str] | None = None,
+    protected: set[str] | None = None,
+) -> None:
     bases = _base_dirs(output_dir)
-    for base in (bases["output"] / "stems", bases["cache"], bases["logs"]):
-        if not base.exists():
+    roots: list[pathlib.Path] = []
+    if wanted is None or "separation" in wanted:
+        roots.append(bases["output"] / "stems")
+    if wanted is None or "decode" in wanted:
+        roots.append(bases["cache"])
+    if wanted is None or "logs" in wanted:
+        roots.append(bases["logs"])
+    prot = protected or set()
+    for base in roots:
+        try:
+            if not base.exists():
+                continue
+            dirs = sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+        except OSError:
             continue
-        for dirpath in sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if dirpath.is_dir() and not any(dirpath.iterdir()):
-                try:
+        for dirpath in dirs:
+            try:
+                if dirpath.is_symlink() or not dirpath.is_dir():
+                    continue
+                resolved = _norm_resolved(dirpath)
+                if _is_under_any(resolved, prot) or is_registered(dirpath):
+                    continue
+                if not any(dirpath.iterdir()):
                     dirpath.rmdir()
-                except OSError:
-                    pass
+            except OSError:
+                pass
 
 
 def cache_summary(output_dir: str | pathlib.Path | None = None) -> str:

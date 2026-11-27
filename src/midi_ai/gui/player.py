@@ -35,6 +35,7 @@ import numpy as np
 import soundfile as sf
 from PySide6.QtCore import (
     QCoreApplication,
+    QEvent,
     QIODevice,
     QObject,
     QThread,
@@ -44,6 +45,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtMultimedia import (
     QAudio,
+    QAudioDevice,
     QAudioFormat,
     QAudioSink,
     QMediaDevices,
@@ -59,17 +61,17 @@ log = get_logger("player")
 
 _DEFAULT_SR = 44100
 _CHANNELS = 2
-# 120 ms 硬件输出缓冲（大于单次 4096 帧拉流长度，且严格按帧对齐）：
-# 兼顾切轨/静音低延迟与 Windows GIL/界面重绘场景下的零欠载防抖
-_SINK_BUFFER_MS = 120
-# 单次 pull 最多混音 4096 帧（约 93 ms）
-_MAX_CHUNK_FRAMES = 4096
+# 180 ms 硬件输出缓冲 + 单次最多 2048 帧（约 46.4 ms）：
+# 保证缓冲池内始终保留 3–4 块余量抗 Windows GIL/磁盘抖动，同时保持低切轨延迟
+_SINK_BUFFER_MS = 180
+_MAX_CHUNK_FRAMES = 2048
 # 切轨 / 定位 / 起播时 5 ms 微淡入，彻底消除爆破音（click/pop）
 _FADE_FRAMES = 220
 # UI 刷新节流：30 FPS 足够流畅，又不会让 positionChanged 信号洪泛阻塞事件循环
 _POSITION_INTERVAL_MS = 33
 _UI_EMIT_INTERVAL_S = 0.033
 _ROLES = ("original", "midi", "stem")
+_PLAYBACK_CACHE_DIR_READY: pathlib.Path | None = None
 
 # 后台格式转码缓存池（仅用于 MP3 / M4A / 异采样率原曲，去重防重复解码）
 _PREPARE_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="audio-prep")
@@ -155,6 +157,7 @@ def _path_under(path: str | pathlib.Path, directory: str | pathlib.Path) -> bool
 
 
 def _playback_cache_wav(src: pathlib.Path, target_sr: int) -> pathlib.Path | None:
+    global _PLAYBACK_CACHE_DIR_READY
     try:
         st = src.stat()
     except OSError:
@@ -162,11 +165,22 @@ def _playback_cache_wav(src: pathlib.Path, target_sr: int) -> pathlib.Path | Non
     sig = f"{_norm_key(src)}|{st.st_size}|{st.st_mtime_ns}|{target_sr}"
     digest = hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:20]
     cache_dir = TMP_DIR / "playback_cache"
-    try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
+    if _PLAYBACK_CACHE_DIR_READY != cache_dir or not cache_dir.is_dir():
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            _PLAYBACK_CACHE_DIR_READY = cache_dir
+        except OSError:
+            return None
     return cache_dir / f"{digest}.wav"
+
+
+def _file_has_wav_data(path: pathlib.Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file() and path.stat().st_size > 44
+    except OSError:
+        return False
 
 
 def _ensure_cached_wav(src: pathlib.Path, target_sr: int) -> pathlib.Path | None:
@@ -174,7 +188,7 @@ def _ensure_cached_wav(src: pathlib.Path, target_sr: int) -> pathlib.Path | None
     cache_path = _playback_cache_wav(src, target_sr)
     if cache_path is None:
         return None
-    if cache_path.is_file() and cache_path.stat().st_size > 44:
+    if _file_has_wav_data(cache_path):
         return cache_path
 
     key = str(cache_path)
@@ -190,14 +204,14 @@ def _ensure_cached_wav(src: pathlib.Path, target_sr: int) -> pathlib.Path | None
 
     if not owner:
         ev.wait(timeout=30.0)
-        return cache_path if cache_path.is_file() else None
+        return cache_path if _file_has_wav_data(cache_path) else None
 
     tmp = cache_path.with_name(f".{cache_path.stem}.{threading.get_ident()}.tmp.wav")
     try:
-        if not (cache_path.is_file() and cache_path.stat().st_size > 44):
+        if not _file_has_wav_data(cache_path):
             decode_wav(src, tmp, sample_rate=target_sr, channels=_CHANNELS)
             os.replace(tmp, cache_path)
-        return cache_path if cache_path.is_file() else None
+        return cache_path if _file_has_wav_data(cache_path) else None
     except Exception:  # noqa: BLE001
         log.debug("播放音频后台转码失败：%s", src, exc_info=True)
         try:
@@ -269,7 +283,7 @@ class _TrackStream:
 
         # 检查是否已有播放缓存 WAV
         cache_path = _playback_cache_wav(src, self.target_sr)
-        if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 44:
+        if cache_path is not None and _file_has_wav_data(cache_path):
             cached_fh = _can_stream_directly(cache_path, self.target_sr)
             if cached_fh is not None:
                 self._cache_reg = register(cache_path)
@@ -320,18 +334,24 @@ class _TrackStream:
                     return
                 self._cache_reg = register(wav)
                 self._sf = fh
-                self._total_frames = int(len(fh))
+                total = int(len(fh))
+                self._total_frames = total
                 self._cursor = 0
                 self._ready = True
                 self._preparing = False
             cb = self._on_ready
-            if cb is not None:
+            if cb is not None and not self._closed:
                 try:
-                    cb(self._total_frames)
+                    cb(total)
                 except Exception:  # noqa: BLE001
                     pass
         finally:
             self._preparing = False
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     @property
     def total_frames(self) -> int:
@@ -411,6 +431,9 @@ class _MixerState:
         self._eof: bool = False
         self._fade_remaining: int = 0
         self._pull_count: int = 0
+        self._gen: int = 0
+        self._silence_cache: dict[int, bytes] = {}
+        self._mix_buf: np.ndarray | None = None
 
     @property
     def sample_rate(self) -> int:
@@ -423,6 +446,28 @@ class _MixerState:
     @property
     def pull_count(self) -> int:
         return self._pull_count
+
+    def set_sample_format(self, use_float: bool) -> None:
+        with self._lock:
+            self._use_float = bool(use_float)
+            self._frame_bytes = 8 if self._use_float else 4
+            self._silence_cache.clear()
+
+    def _silence_bytes(self, n_frames: int) -> bytes:
+        nbytes = n_frames * self._frame_bytes
+        buf = self._silence_cache.get(nbytes)
+        if buf is None:
+            buf = b"\x00" * nbytes
+            if len(self._silence_cache) < 16:
+                self._silence_cache[nbytes] = buf
+        return buf
+
+    def _work_mix_buffer(self, n_frames: int) -> np.ndarray:
+        if self._mix_buf is None or self._mix_buf.shape[0] < n_frames:
+            self._mix_buf = np.zeros((max(n_frames, _MAX_CHUNK_FRAMES), _CHANNELS), dtype=np.float32)
+        buf = self._mix_buf[:n_frames]
+        buf.fill(0.0)
+        return buf
 
     def is_playing(self) -> bool:
         with self._lock:
@@ -450,6 +495,7 @@ class _MixerState:
             self._playing = bool(playing) and bool(self._tracks)
             if self._playing:
                 self._fade_remaining = _FADE_FRAMES
+            self._gen += 1
             return old
 
     def detach_tracks_under(self, directory: str | pathlib.Path) -> list[_TrackStream]:
@@ -470,6 +516,7 @@ class _MixerState:
                 self._playing = False
                 self._frame_pos = 0
                 self._eof = False
+            self._gen += 1
             return removed
 
     def refresh_max_frames(self) -> int:
@@ -477,10 +524,18 @@ class _MixerState:
             self._max_frames = max((t.total_frames for t in self._tracks), default=0)
             return self._max_frames
 
-    def update_gains(self, gains: list[float]) -> None:
+    def update_gains(self, gains: list[float] | dict[int, float]) -> None:
         with self._lock:
-            for tr, g in zip(self._tracks, gains):
-                tr.gain = float(g)
+            if isinstance(gains, dict):
+                for tr in self._tracks:
+                    g = gains.get(id(tr))
+                    if g is not None:
+                        tr.gain = float(g)
+            else:
+                if len(gains) != len(self._tracks):
+                    return
+                for tr, g in zip(self._tracks, gains):
+                    tr.gain = float(g)
 
     def set_playing(self, playing: bool) -> None:
         with self._lock:
@@ -488,6 +543,7 @@ class _MixerState:
             if self._playing:
                 self._eof = False
                 self._fade_remaining = _FADE_FRAMES
+            self._gen += 1
 
     def set_loop(self, enabled: bool) -> None:
         with self._lock:
@@ -501,6 +557,7 @@ class _MixerState:
             self._frame_pos = target
             self._eof = False
             self._fade_remaining = _FADE_FRAMES
+            self._gen += 1
 
     def frame_pos(self) -> int:
         with self._lock:
@@ -517,10 +574,26 @@ class _MixerState:
                 return True
             return False
 
+    def clock_snapshot(self) -> tuple[int, int, bool]:
+        """单次短锁读回 (frame_pos, max_frames, eof_consumed)，减少 33ms 锁争用。"""
+        with self._lock:
+            eof = self._eof
+            if eof:
+                self._eof = False
+            return self._frame_pos, self._max_frames, eof
+
     def advance_headless(self, frames: int) -> bool:
         """无声卡环境兜底：按墙钟推进帧位置，返回是否到达 EOF。"""
         with self._lock:
             if not self._playing or not self._tracks or frames <= 0:
+                return False
+            if all(tr.preparing for tr in self._tracks):
+                return False
+            if self._max_frames <= 0:
+                if all((not tr.preparing) for tr in self._tracks):
+                    self._playing = False
+                    self._eof = True
+                    return True
                 return False
             self._frame_pos += frames
             if self._max_frames > 0 and self._frame_pos >= self._max_frames:
@@ -538,13 +611,18 @@ class _MixerState:
         if max_frames <= 0:
             return b""
 
+        # 1) 极短锁内拍取当前帧游标与音轨快照，绝不在锁内做磁盘 I/O
         with self._lock:
             self._pull_count += 1
             if not self._playing or not self._tracks:
-                return b"\x00" * (max_frames * self._frame_bytes)
+                return self._silence_bytes(max_frames)
             if all(tr.preparing for tr in self._tracks):
                 # 全部音轨都在后台首次解码（如刚导入的大 MP3）：先出静音不跳前奏
-                return b"\x00" * (max_frames * self._frame_bytes)
+                return self._silence_bytes(max_frames)
+            if self._max_frames <= 0 and all((not tr.preparing) for tr in self._tracks):
+                self._eof = True
+                self._playing = False
+                return self._silence_bytes(max_frames)
 
             if self._max_frames > 0 and self._frame_pos >= self._max_frames:
                 if self._loop:
@@ -553,57 +631,66 @@ class _MixerState:
                 else:
                     self._eof = True
                     self._playing = False
-                    return b"\x00" * (max_frames * self._frame_bytes)
+                    return self._silence_bytes(max_frames)
 
+            gen = self._gen
             pos = self._frame_pos
-            if self._max_frames > 0 and not self._loop:
+            if self._max_frames > 0:
                 n_read = min(max_frames, self._max_frames - pos)
             else:
                 n_read = max_frames
+            fade_rem = self._fade_remaining
+            track_gains = [(tr, tr.gain) for tr in self._tracks if tr.gain > 1e-6]
 
-            mix = np.zeros((n_read, _CHANNELS), dtype=np.float32)
-            for tr in self._tracks:
-                gain = tr.gain
-                if gain <= 1e-6:
-                    continue
-                chunk = tr.read_at(pos, n_read)
-                if chunk is not None and chunk.shape[0] > 0:
-                    got = chunk.shape[0]
-                    mix[:got] += chunk * gain
+        if n_read <= 0:
+            return self._silence_bytes(max_frames)
 
-            if self._fade_remaining > 0:
-                k = min(n_read, self._fade_remaining)
-                start_idx = _FADE_FRAMES - self._fade_remaining
-                ramp = (
-                    np.arange(start_idx, start_idx + k, dtype=np.float32) + 1.0
-                ) / float(_FADE_FRAMES)
-                mix[:k] *= ramp[:, None]
-                self._fade_remaining -= k
+        # 2) 无锁执行各轨磁盘读取、浮点混音、淡入与软限幅
+        mix = self._work_mix_buffer(n_read)
+        for tr, gain in track_gains:
+            chunk = tr.read_at(pos, n_read)
+            if chunk is not None and chunk.shape[0] > 0:
+                got = chunk.shape[0]
+                if gain != 1.0:
+                    chunk *= gain
+                mix[:got] += chunk
 
-            self._frame_pos = pos + n_read
-            if self._max_frames > 0 and self._frame_pos >= self._max_frames:
-                if self._loop:
-                    self._frame_pos = 0
-                    self._fade_remaining = _FADE_FRAMES
-                else:
-                    self._eof = True
-                    self._playing = False
+        if fade_rem > 0 and n_read > 0:
+            k = min(n_read, fade_rem)
+            start_idx = _FADE_FRAMES - fade_rem
+            ramp = (
+                np.arange(start_idx, start_idx + k, dtype=np.float32) + 1.0
+            ) / float(_FADE_FRAMES)
+            mix[:k] *= ramp[:, None]
 
-        if n_read < max_frames:
-            padded = np.zeros((max_frames, _CHANNELS), dtype=np.float32)
-            padded[:n_read] = mix
-            mix = padded
+        if not np.isfinite(mix).all():
+            np.nan_to_num(mix, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
 
-        # 柔和软限幅：低于 0.85 完全线性无音染，超过 0.85 时用 tanh 平滑逼近 0.98，
-        # 避免多轨 MIDI / 分轨叠加瞬时超 1.0 时硬削波成刺耳杂音。
+        # 柔和软限幅：低于 0.85 完全线性无音染，超过 0.85 时用 tanh 平滑逼近 0.98
         abs_mix = np.abs(mix)
         over = abs_mix > 0.85
         if bool(over.any()):
             knee = np.float32(0.85)
             span = np.float32(0.13)
             limited = knee + span * np.tanh((abs_mix - knee) / span)
-            mix = np.where(over, np.sign(mix) * limited, mix)
+            np.copyto(mix, np.sign(mix) * limited, where=over)
         np.clip(mix, -1.0, 1.0, out=mix)
+
+        # 3) 短锁提交推进后的帧游标（若期间发生 seek/切轨/暂停则直接输出静音，绝不吐出旧片段）
+        with self._lock:
+            if self._gen != gen or not self._playing:
+                return self._silence_bytes(n_read)
+            self._frame_pos = pos + n_read
+            if fade_rem > 0:
+                self._fade_remaining = max(0, fade_rem - min(n_read, fade_rem))
+            if self._max_frames > 0 and self._frame_pos >= self._max_frames:
+                if self._loop:
+                    self._frame_pos = 0
+                    self._fade_remaining = _FADE_FRAMES
+                else:
+                    self._eof = True
+                    self._playing = False
+
         if self._use_float:
             return mix.astype("<f4", copy=False).tobytes()
         return np.rint(mix * 32767.0).astype("<i2").tobytes()
@@ -645,6 +732,15 @@ class _AudioEngineWorker(QObject):
         self._started = False
         self.failed = False
 
+    def _close_io(self) -> None:
+        if self._io is not None:
+            try:
+                self._io.close()
+                self._io.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+            self._io = None
+
     def _init_sink(self) -> bool:
         if self.failed:
             return False
@@ -654,7 +750,10 @@ class _AudioEngineWorker(QObject):
             self.failed = True
             return False
         try:
-            self._io = _MixerIO(self._state, self)
+            if self._io is None:
+                self._io = _MixerIO(self._state, self)
+            elif not self._io.isOpen():
+                self._io.open(QIODevice.OpenModeFlag.ReadOnly)
             self._sink = QAudioSink(self._device, self._fmt, self)
             buf_frames = max(
                 1024, self._state.sample_rate * _SINK_BUFFER_MS // 1000
@@ -666,7 +765,7 @@ class _AudioEngineWorker(QObject):
         except Exception as exc:  # noqa: BLE001
             log.warning("音频线程初始化 QAudioSink 失败（降级无声时钟）：%s", exc)
             self._sink = None
-            self._io = None
+            self._close_io()
             self.failed = True
             return False
 
@@ -744,6 +843,7 @@ class _AudioEngineWorker(QObject):
             try:
                 if self._sink.state() != QAudio.State.StoppedState:
                     self._sink.stop()
+                self._sink.setParent(None)
                 self._sink.deleteLater()
             except Exception:  # noqa: BLE001
                 pass
@@ -752,10 +852,15 @@ class _AudioEngineWorker(QObject):
         if self._io is not None:
             try:
                 self._io.close()
+                self._io.setParent(None)
                 self._io.deleteLater()
             except Exception:  # noqa: BLE001
                 pass
             self._io = None
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        except Exception:  # noqa: BLE001
+            pass
         th = QThread.currentThread()
         if th is not None:
             th.quit()
@@ -921,7 +1026,7 @@ class AudioPlayer(QObject):
         self._cmdStop.connect(worker.stop_if_empty)
         self._cmdRebindDevice.connect(worker.rebind_device)
         self._cmdShutdown.connect(worker.shutdown)
-        thread.start(QThread.Priority.TimeCriticalPriority)
+        thread.start(QThread.Priority.HighPriority)
         self._audio_thread = thread
         self._audio_worker = worker
 
@@ -937,8 +1042,21 @@ class AudioPlayer(QObject):
             return
         self._audio_device_id = new_id
         self._audio_device = new_dev
-        if not new_dev.isNull() and not new_dev.isFormatSupported(self._audio_format):
-            return
+        target_fmt = self._audio_format
+        if not new_dev.isNull() and not new_dev.isFormatSupported(target_fmt):
+            alt_fmt = QAudioFormat(self._audio_format)
+            alt_fmt.setSampleFormat(
+                QAudioFormat.SampleFormat.Int16
+                if self._use_float
+                else QAudioFormat.SampleFormat.Float
+            )
+            if new_dev.isFormatSupported(alt_fmt):
+                target_fmt = alt_fmt
+                self._audio_format = alt_fmt
+                self._use_float = alt_fmt.sampleFormat() == QAudioFormat.SampleFormat.Float
+                self._mixer.set_sample_format(self._use_float)
+            else:
+                new_dev = QAudioDevice()
         if self._audio_thread is None and not new_dev.isNull():
             self._start_audio_thread()
             if self._playing_intent:
@@ -946,7 +1064,7 @@ class AudioPlayer(QObject):
             return
         if self._audio_thread is not None and self._audio_thread.isRunning():
             log.info("检测到默认音频输出设备变化，正在无缝切换输出设备")
-            self._cmdRebindDevice.emit(new_dev, self._audio_format)
+            self._cmdRebindDevice.emit(new_dev, target_fmt)
 
     @property
     def _has_hardware_engine(self) -> bool:
@@ -1022,7 +1140,8 @@ class AudioPlayer(QObject):
     def _on_track_ready(self) -> None:
         max_f = self._mixer.refresh_max_frames()
         dur = max_f / float(self._sample_rate) if max_f > 0 else 0.0
-        if dur > self._duration:
+        all_ready = all(not tr.preparing for tr in self._tracks)
+        if dur > 0 and (dur > self._duration or (all_ready and abs(dur - self._duration) > 1e-3)):
             self._duration = dur
             self.durationChanged.emit(self._duration)
 
@@ -1087,7 +1206,7 @@ class AudioPlayer(QObject):
             norm = self._key(source.path)
             existing = old_by_key.get(norm)
             gain = self._gain_for(source)
-            if existing is not None and id(existing) not in reused_ids:
+            if existing is not None and not existing.closed and id(existing) not in reused_ids:
                 existing.source = source
                 existing.gain = gain
                 kept_tracks.append(existing)
@@ -1112,16 +1231,25 @@ class AudioPlayer(QObject):
 
         self._rebuild_proxies()
         self._duration = self._compute_duration()
+        stopped_now = False
         if playing and self._sources:
             self._ensure_sink_active()
             if not self._timer.isActive():
                 self._timer.start()
         elif not self._sources:
+            was_active = self._playing_intent or self._paused
+            self._playing_intent = False
+            self._paused = False
+            self._timer.stop()
+            self._mixer.seek_frame(0)
             self._stop_sink()
+            stopped_now = was_active
 
         self.durationChanged.emit(self._duration)
         self._last_ui_emit = time.monotonic()
         self.positionChanged.emit(self.position())
+        if stopped_now:
+            self.stateChanged.emit("stopped")
         self.sourcesChanged.emit(list(self._sources))
 
     def set_original(self, path: str | pathlib.Path | None) -> None:
@@ -1189,6 +1317,7 @@ class AudioPlayer(QObject):
             self._emit_position(0.0)
             self.stateChanged.emit("stopped")
         else:
+            self._refresh_volumes()
             self.durationChanged.emit(self._duration)
         self.sourcesChanged.emit(list(self._sources))
 
@@ -1273,7 +1402,10 @@ class AudioPlayer(QObject):
         return _clamp01(gain)
 
     def _refresh_volumes(self) -> None:
-        gains = [self._gain_for(s) for s in self._sources]
+        gains = {
+            id(tr): self._gain_for(src)
+            for src, tr in zip(self._sources, self._tracks)
+        }
         self._mixer.update_gains(gains)
 
     # ------------------------------------------------------------------
@@ -1418,15 +1550,19 @@ class AudioPlayer(QObject):
 
     def duration(self) -> float:
         """全局时间轴时长：所有源中的最大时长（秒）。"""
-        cur = self._compute_duration()
-        if cur > self._duration:
-            self._duration = cur
+        if self._duration <= 0.0 and self._tracks:
+            cur = self._compute_duration()
+            if cur > self._duration:
+                self._duration = cur
         return self._duration
 
     def play(self) -> None:
         if not self._sources:
             return
         max_f = self._mixer.refresh_max_frames()
+        dur = max_f / float(self._sample_rate) if max_f > 0 else 0.0
+        if dur > self._duration:
+            self._duration = dur
         if max_f > 0 and self._mixer.frame_pos() >= max_f:
             self._mixer.seek_frame(0)
         self._playing_intent = True
@@ -1441,6 +1577,8 @@ class AudioPlayer(QObject):
         self.stateChanged.emit("playing")
 
     def pause(self) -> None:
+        if not self._sources:
+            return
         self._playing_intent = False
         self._paused = True
         self._mixer.set_playing(False)
@@ -1460,13 +1598,19 @@ class AudioPlayer(QObject):
         self.stateChanged.emit("stopped")
 
     def seek(self, seconds: float) -> None:
+        try:
+            sec = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(sec):
+            return
         duration = self.duration()
         if duration > 0:
-            seconds = min(max(0.0, float(seconds)), duration)
+            sec = min(max(0.0, sec), duration)
         else:
-            seconds = max(0.0, float(seconds))
-        self._mixer.seek_frame(int(round(seconds * self._sample_rate)))
-        self._emit_position(seconds)
+            sec = max(0.0, sec)
+        self._mixer.seek_frame(int(round(sec * self._sample_rate)))
+        self._emit_position(sec)
 
     def _emit_position(self, seconds: float) -> None:
         self._last_ui_emit = time.monotonic()
@@ -1487,20 +1631,34 @@ class AudioPlayer(QObject):
             return
         now = time.monotonic()
 
-        # 无可用音频硬件时的兜底墙钟（确保无声卡测试机也能正常推进位置）
+        # 无可用音频硬件时的兜底墙钟（确保无声卡测试机/拔掉声卡后也能准确接管而不跳爆）
         if not self._has_hardware_engine:
             dt = max(0.0, now - self._last_headless_tick)
             self._last_headless_tick = now
             self._mixer.advance_headless(int(round(dt * self._sample_rate)))
+        else:
+            self._last_headless_tick = now
 
-        if self._mixer.consume_eof():
+        frame_pos, max_f, eof = self._mixer.clock_snapshot()
+        if max_f > 0:
+            dur = max_f / float(self._sample_rate)
+            if dur > self._duration:
+                self._duration = dur
+                self.durationChanged.emit(self._duration)
+        pos = frame_pos / float(self._sample_rate)
+        if self._duration > 0:
+            pos = min(max(0.0, pos), self._duration)
+        else:
+            pos = max(0.0, pos)
+
+        if eof:
             self._timer.stop()
             self._playing_intent = False
             self._paused = False
             self._suspend_sink()
-            self._emit_position(self.position())
+            self._emit_position(pos)
             self.stateChanged.emit("stopped")
             return
 
         if now - self._last_ui_emit >= _UI_EMIT_INTERVAL_S:
-            self._emit_position(self.position())
+            self._emit_position(pos)

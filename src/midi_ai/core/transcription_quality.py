@@ -10,7 +10,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+
+import numpy as np
 
 from .midi_project import MidiNote, MidiProject
 
@@ -19,6 +22,38 @@ def iter_notes(project: MidiProject):
     for track in project.tracks:
         for note in track.notes:
             yield note
+
+
+def note_summary(project: MidiProject) -> dict:
+    """单遍轻量统计（O(N)，无排序、无复音采样），供 GUI 热路径使用。"""
+    count = 0
+    pitch_min: int | None = None
+    pitch_max: int | None = None
+    horizon = 0.0
+    for track in project.tracks:
+        for note in track.notes:
+            count += 1
+            if pitch_min is None or note.pitch < pitch_min:
+                pitch_min = note.pitch
+            if pitch_max is None or note.pitch > pitch_max:
+                pitch_max = note.pitch
+            if note.end > horizon:
+                horizon = note.end
+    if count == 0:
+        return {
+            "notes": 0,
+            "tracks": project.track_count,
+            "duration_s": round(project.duration, 3),
+            "pitch_min": 0,
+            "pitch_max": 0,
+        }
+    return {
+        "notes": count,
+        "tracks": project.track_count,
+        "duration_s": round(horizon, 3),
+        "pitch_min": int(pitch_min),
+        "pitch_max": int(pitch_max),
+    }
 
 
 def note_stats(project: MidiProject) -> dict:
@@ -42,14 +77,49 @@ def note_stats(project: MidiProject) -> dict:
         k = min(len(values) - 1, max(0, int(round(p * (len(values) - 1)))))
         return round(values[k], 4)
 
-    # 复音度：10ms 步长采样同时发声数
+    # 复音度：常规时长（<=7200s）走 10ms 差分数组采样；异常超长工程改用 O(N log N) 扫描线避免 OOM
     horizon = max(n.end for n in notes)
-    step = 0.01
-    poly: list[int] = []
-    t = 0.0
-    while t < horizon:
-        poly.append(sum(1 for n in notes if n.start <= t < n.end))
-        t += step
+    if not math.isfinite(horizon) or horizon <= 0.0:
+        poly_max = len(notes) if notes else 0
+        poly_mean = 0.0
+    elif horizon > 7200.0:
+        events: list[tuple[float, int]] = []
+        for n in notes:
+            if math.isfinite(n.start) and math.isfinite(n.end) and n.end > n.start:
+                events.append((n.start, 1))
+                events.append((n.end, -1))
+        events.sort(key=lambda e: (e[0], e[1]))
+        cur = 0
+        poly_max = 0
+        area = 0.0
+        prev_t = events[0][0] if events else 0.0
+        for t, delta in events:
+            if t > prev_t:
+                area += cur * (t - prev_t)
+                prev_t = t
+            cur += delta
+            if cur > poly_max:
+                poly_max = cur
+        poly_mean = round(area / horizon, 3)
+    else:
+        step = 0.01
+        n_steps = int(horizon / step) + 2
+        ts = np.arange(n_steps, dtype=np.float64) * step
+        ts = ts[ts < horizon]
+        if ts.size:
+            starts = np.fromiter((n.start for n in notes), dtype=np.float64, count=len(notes))
+            ends = np.fromiter((n.end for n in notes), dtype=np.float64, count=len(notes))
+            lo = np.searchsorted(ts, starts, side="left")
+            hi = np.searchsorted(ts, ends, side="left")
+            diff = np.zeros(ts.size + 1, dtype=np.int32)
+            np.add.at(diff, lo, 1)
+            np.add.at(diff, hi, -1)
+            poly = np.cumsum(diff[:-1])
+            poly_max = int(poly.max())
+            poly_mean = round(float(poly.mean()), 3)
+        else:
+            poly_max = 0
+            poly_mean = 0.0
     return {
         "notes": len(notes),
         "tracks": project.track_count,
@@ -62,8 +132,8 @@ def note_stats(project: MidiProject) -> dict:
         "note_len_p05_s": pct(durations, 0.05),
         "note_len_p50_s": pct(durations, 0.50),
         "note_len_p95_s": pct(durations, 0.95),
-        "polyphony_max": max(poly) if poly else 0,
-        "polyphony_mean": round(sum(poly) / len(poly), 3) if poly else 0.0,
+        "polyphony_max": poly_max,
+        "polyphony_mean": poly_mean,
         "short_lt_50ms": sum(1 for d in durations if d < 0.05),
         "short_lt_30ms": sum(1 for d in durations if d < 0.03),
     }
@@ -130,8 +200,8 @@ def compare_projects(
             offset_errors.append(abs(cand[best].end - r.end))
     ref_n = len(ref)
     cand_n = len(cand)
-    precision = matched / cand_n if cand_n else 1.0
-    recall = matched / ref_n if ref_n else 1.0
+    precision = matched / cand_n if cand_n else (1.0 if ref_n == 0 else 0.0)
+    recall = matched / ref_n if ref_n else (1.0 if cand_n == 0 else 0.0)
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
 
     def mean(values: list[float]) -> float:

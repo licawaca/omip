@@ -43,9 +43,12 @@ class ElidedLabel(QLabel):
         self._marquee = bool(marquee)
         self._offset = 0
         self._pause = 0
+        self._rewind_pending = False
         # 绘制层裁剪：文本溢出自身 rect 时（缺字库导致 fontMetrics 与实际
         # 绘制字体不一致）不会画到相邻控件上，用于音轨行的名称 / 状态槽。
         self._clip = False
+        self._cached_max_offset: int | None = None
+        self._cached_avail: int = -1
         self._timer = QTimer(self)
         self._timer.setInterval(self._TICK_MS)
         self._timer.timeout.connect(self._tick)
@@ -79,10 +82,12 @@ class ElidedLabel(QLabel):
         text = text or ""
         changed = text != self._full
         self._full = text
-        self.setToolTip(text)
         if changed:
+            self.setToolTip(text)
             self._offset = 0
             self._pause = 0
+            self._rewind_pending = False
+            self._cached_max_offset = None
         self._refresh()
         self._update_timer()
 
@@ -93,6 +98,8 @@ class ElidedLabel(QLabel):
         self._marquee = bool(enabled)
         self._offset = 0
         self._pause = 0
+        self._rewind_pending = False
+        self._cached_max_offset = None
         self._refresh()
         self._update_timer()
 
@@ -114,48 +121,62 @@ class ElidedLabel(QLabel):
         return self.fontMetrics().horizontalAdvance(self._full) > self._available()
 
     def _max_offset(self) -> int:
-        """最小的丢弃字符数：丢掉这么多后，剩余文本刚好放得下。"""
+        """最小的丢弃字符数：丢掉这么多后，剩余文本刚好放得下（按可用宽度缓存）。"""
         avail = self._available()
+        if self._cached_max_offset is not None and self._cached_avail == avail:
+            return self._cached_max_offset
         metrics = self.fontMetrics()
+        found = max(0, len(self._full) - 1)
         for offset in range(0, len(self._full)):
             if metrics.horizontalAdvance(self._full[offset:]) <= avail:
-                return offset
-        return max(0, len(self._full) - 1)
+                found = offset
+                break
+        self._cached_avail = avail
+        self._cached_max_offset = found
+        return found
 
     def _update_timer(self) -> None:
-        if self._needs_scroll():
+        if self.isVisible() and self._needs_scroll():
             if not self._timer.isActive():
                 self._timer.start()
         else:
             if self._timer.isActive():
                 self._timer.stop()
-            self._offset = 0
+            if not self._needs_scroll():
+                self._offset = 0
+                self._rewind_pending = False
 
     def _tick(self) -> None:
-        if not self._needs_scroll():
+        if not self.isVisible() or not self._needs_scroll():
             self._timer.stop()
-            self._offset = 0
-            self._refresh()
+            if not self._needs_scroll():
+                self._offset = 0
+                self._rewind_pending = False
+                self._refresh()
             return
         if self._pause > 0:
             self._pause -= 1
+            if self._pause == 0 and self._rewind_pending:
+                self._rewind_pending = False
+                self._rewind()
             return
         limit = self._max_offset()
         if self._offset >= limit:
             self._offset = limit
             self._pause = self._PAUSE_TICKS
+            self._rewind_pending = True
             self._refresh()
-            # 停顿结束后回到起点重新滚入
-            QTimer.singleShot(self._TICK_MS * self._PAUSE_TICKS, self._rewind)
             return
         self._offset += 1
         self._refresh()
 
     def _rewind(self) -> None:
         if not self._needs_scroll():
+            self._rewind_pending = False
             return
         self._offset = 0
         self._pause = self._PAUSE_TICKS
+        self._rewind_pending = False
         self._refresh()
 
     def _refresh(self) -> None:
@@ -193,5 +214,15 @@ class ElidedLabel(QLabel):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._cached_max_offset = None
         self._refresh()
+        self._update_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
         self._update_timer()

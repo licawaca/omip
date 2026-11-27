@@ -20,9 +20,10 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from typing import Callable
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal, Slot
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, Signal, Slot
 
 from ..config import PACKAGE_DIR, PROJECT_ROOT
 from ..exceptions import RenderError, TaskCancelled
@@ -71,6 +72,8 @@ class RenderTicket:
         self.killed = False
         self.results: list[str] = []
         self.progress_cb: Callable[[float, str], None] | None = None
+        self.kill_gen: int = 0
+        self._bridge_ref: "weakref.ref[RenderBridge] | None" = None
 
     # ------------------------------------------------------------------
     def out_paths(self) -> list[str]:
@@ -95,8 +98,14 @@ class RenderTicket:
                 return self.result
             if cancel_cb is not None and cancel_cb():
                 self.killed = True
+                bridge = self._bridge_ref() if self._bridge_ref is not None else None
+                if bridge is not None:
+                    bridge.cancel(self)
                 raise TaskCancelled("用户取消渲染")
             if deadline is not None and time.monotonic() > deadline:
+                bridge = self._bridge_ref() if self._bridge_ref is not None else None
+                if bridge is not None:
+                    bridge.cancel(self)
                 raise TimeoutError(f"渲染超时：{self.out_paths()}")
 
 
@@ -107,8 +116,10 @@ class RenderBridge(QObject):
     progress = Signal(object, float, str)
     #: (ticket,)
     finished = Signal(object)
-    #: 工作线程 → 主线程的提交信号
+    #: 工作线程 → 主线程的提交 / 取消信号
     requestReceived = Signal(object)
+    cancelRequested = Signal(object)
+    killAllRequested = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -117,12 +128,16 @@ class RenderBridge(QObject):
         self._manifest: pathlib.Path | None = None
         self._stdout_buf = b""
         self._stderr_buf = b""
+        self._proc_state: dict[QProcess, dict] = {}
         self._lock = threading.Lock()
+        self._kill_gen = 0
         self._cache: dict[str, list[str]] = {}
         #: 实际拉起过子进程的次数（测试断言缓存命中 / 单飞用）
         self.spawned = 0
         self.cache_hits = 0
         self.requestReceived.connect(self._on_request)
+        self.cancelRequested.connect(self._cancel_on_main)
+        self.killAllRequested.connect(self._kill_all_on_main)
 
     # ------------------------------------------------------------------
     @property
@@ -132,37 +147,107 @@ class RenderBridge(QObject):
     def submit(self, kind: str, params: dict) -> RenderTicket:
         """提交渲染（可从任意线程调用；真正启动在主线程）。"""
         ticket = RenderTicket(kind, params)
+        with self._lock:
+            ticket.kill_gen = self._kill_gen
+        ticket._bridge_ref = weakref.ref(self)
         self.requestReceived.emit(ticket)
         return ticket
 
-    def cancel(self, ticket: RenderTicket) -> None:
-        """取消指定任务：直接 kill 子进程。"""
+    @Slot(object)
+    def _cancel_on_main(self, ticket: RenderTicket) -> None:
         with self._lock:
-            if self._ticket is ticket and self._process is not None:
-                ticket.killed = True
-                log.info("取消渲染子进程：%s", ticket.out_paths())
-                self._process.kill()
+            proc = self._process if self._ticket is ticket else None
+        if proc is not None:
+            log.info("取消渲染子进程：%s", ticket.out_paths())
+            proc.kill()
 
-    def kill_all(self) -> None:
-        """终止当前渲染（切换 / 重转 / 切歌 / 关闭软件时调用）。"""
+    @Slot()
+    def _kill_all_on_main(self) -> None:
         with self._lock:
             ticket = self._ticket
-            proc = self._process
+            procs = list(self._proc_state.keys())
+            if self._process is not None and self._process not in self._proc_state:
+                procs.append(self._process)
+            if not procs and ticket is not None:
+                self._ticket = None
+        for proc in procs:
+            log.info("终止渲染子进程（kill_all）")
+            try:
+                proc.kill()
+            except RuntimeError:
+                pass
+        if not procs and ticket is not None and not ticket.done.is_set():
+            ticket.killed = True
+            ticket.error = ticket.error or "渲染已终止"
+            ticket.done.set()
+            self.finished.emit(ticket)
+
+    def cancel(self, ticket: RenderTicket) -> None:
+        """取消指定任务：直接 kill 子进程（跨线程调用自动切回主线程）。"""
+        need_kill = False
+        with self._lock:
+            ticket.killed = True
+            if self._ticket is ticket and self._process is not None:
+                need_kill = True
+        if not need_kill:
+            return
+        if QThread.currentThread() is self.thread():
+            self._cancel_on_main(ticket)
+        else:
+            self.cancelRequested.emit(ticket)
+
+    def kill_all(self) -> None:
+        """终止当前渲染（切换 / 重转 / 切歌 / 关闭软件时调用，跨线程自动回主线程）。"""
+        with self._lock:
+            self._kill_gen += 1
+            ticket = self._ticket
+            has_procs = (self._process is not None) or bool(self._proc_state)
         if ticket is not None:
             ticket.killed = True
             ticket.error = "渲染已终止"
-        if proc is not None:
-            log.info("终止渲染子进程（kill_all）")
-            proc.kill()
+        if not has_procs and ticket is None:
+            return
+        if QThread.currentThread() is self.thread():
+            self._kill_all_on_main()
+        else:
+            self.killAllRequested.emit()
 
     def stop(self) -> None:
         """兼容别名。"""
         self.kill_all()
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _file_sig(path_val) -> list | None:
+        if not path_val:
+            return None
+        try:
+            st = pathlib.Path(str(path_val)).stat()
+            return [int(st.st_size), int(st.st_mtime_ns)]
+        except OSError:
+            return None
+
     def _cache_key(self, ticket: RenderTicket) -> str:
         payload = {k: v for k, v in ticket.params.items()}
         payload["kind"] = ticket.kind
+        sf_sig = self._file_sig(payload.get("soundfont"))
+        if payload.get("soundfont"):
+            if sf_sig is None:
+                return ""
+            payload["_sf_sig"] = sf_sig
+        if ticket.kind == "batch":
+            entry_sigs = []
+            for e in payload.get("entries", []):
+                msig = self._file_sig(e.get("midi"))
+                if msig is None:
+                    return ""
+                entry_sigs.append(msig)
+            payload["_midi_sigs"] = entry_sigs
+        elif payload.get("midi"):
+            msig = self._file_sig(payload.get("midi"))
+            if msig is None:
+                return ""
+            payload["_midi_sig"] = msig
         try:
             blob = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         except (TypeError, ValueError):
@@ -191,7 +276,10 @@ class RenderBridge(QObject):
             self.cache_hits += 1
             self.progress.emit(ticket, 1.0, "命中渲染缓存")
             if ticket.progress_cb:
-                ticket.progress_cb(1.0, "命中渲染缓存")
+                try:
+                    ticket.progress_cb(1.0, "命中渲染缓存")
+                except Exception:  # noqa: BLE001
+                    log.debug("缓存命中进度回调异常", exc_info=True)
             self.finished.emit(ticket)
             return True
         return False
@@ -199,16 +287,25 @@ class RenderBridge(QObject):
     @Slot(object)
     def _on_request(self, ticket: RenderTicket) -> None:
         with self._lock:
-            if self._ticket is not None:
-                # 单飞策略：旧任务被新任务顶替，立刻回收旧子进程。
-                old = self._ticket
-                old.killed = True
-                old.error = "被新的渲染任务取代"
-                if self._process is not None:
-                    self._process.kill()
-            self._ticket = ticket
-            self._stdout_buf = b""
-            self._stderr_buf = b""
+            cancelled_early = ticket.killed or (ticket.kill_gen != self._kill_gen)
+            if cancelled_early:
+                ticket.killed = True
+                ticket.error = ticket.error or "渲染已取消"
+            else:
+                if self._ticket is not None:
+                    # 单飞策略：旧任务被新任务顶替，立刻回收旧子进程。
+                    old = self._ticket
+                    old.killed = True
+                    old.error = "被新的渲染任务取代"
+                    if self._process is not None:
+                        self._process.kill()
+                self._ticket = ticket
+                self._stdout_buf = b""
+                self._stderr_buf = b""
+        if cancelled_early:
+            ticket.done.set()
+            self.finished.emit(ticket)
+            return
 
         if self._cache_hit(ticket):
             with self._lock:
@@ -227,47 +324,56 @@ class RenderBridge(QObject):
                 if self._ticket is ticket:
                     self._ticket = None
 
-    def _build_args(self, ticket: RenderTicket) -> list[str]:
+    def _build_args(self, ticket: RenderTicket) -> tuple[list[str], pathlib.Path | None]:
         p = ticket.params
-        args = [
-            "-m",
-            RENDER_WORKER_MODULE,
+
+        def _opt(key: str, default):
+            val = p.get(key)
+            return default if val is None else val
+
+        prefix = (
+            ["--render-worker"]
+            if getattr(sys, "frozen", False)
+            else ["-m", RENDER_WORKER_MODULE]
+        )
+        args = prefix + [
             "--soundfont",
-            str(p.get("soundfont") or ""),
+            str(_opt("soundfont", "")),
             "--sample-rate",
-            str(int(p.get("sample_rate") or 44100)),
+            str(int(_opt("sample_rate", 44100))),
             "--tail-seconds",
-            str(float(p.get("tail_seconds") or 0.0)),
+            str(float(_opt("tail_seconds", 0.0))),
             "--gain",
-            str(float(p.get("gain") or 1.0)),
+            str(float(_opt("gain", 1.0))),
             "--target-peak",
-            str(float(p.get("target_peak") or 0.95)),
+            str(float(_opt("target_peak", 0.95))),
             "--max-gain",
-            str(float(p.get("max_gain") or 64.0)),
+            str(float(_opt("max_gain", 64.0))),
             "--target-rms-dbfs",
-            str(float(p.get("target_rms_dbfs") or -13.0)),
+            str(float(_opt("target_rms_dbfs", -13.0))),
             "--max-gain-db",
-            str(float(p.get("max_gain_db") or 36.0)),
+            str(float(_opt("max_gain_db", 36.0))),
             "--limiter-knee",
-            str(float(p.get("limiter_knee") or 0.75)),
+            str(float(_opt("limiter_knee", 0.75))),
             "--limiter-ceiling",
-            str(float(p.get("limiter_ceiling") or 0.95)),
+            str(float(_opt("limiter_ceiling", 0.95))),
             "--silence-floor",
-            str(float(p.get("silence_floor") or 1e-3)),
+            str(float(_opt("silence_floor", 1e-3))),
             "--max-polyphony",
-            str(int(p.get("max_polyphony") or 96)),
+            str(int(_opt("max_polyphony", 96))),
         ]
+        manifest: pathlib.Path | None = None
         if p.get("normalize") is False:
             args.append("--no-normalize")
         if ticket.kind == "batch":
             fd, name = tempfile.mkstemp(prefix="midi_render_", suffix=".json")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"entries": p.get("entries", [])}, fh, ensure_ascii=True)
-            self._manifest = pathlib.Path(name)
-            args += ["--manifest", str(self._manifest)]
+            manifest = pathlib.Path(name)
+            args += ["--manifest", str(manifest)]
         else:
             args += ["--midi", str(p["midi"]), "--out", str(p["out"])]
-        return args
+        return args, manifest
 
     def _start_process(self, ticket: RenderTicket) -> None:
         env = QProcessEnvironment.systemEnvironment()
@@ -275,35 +381,55 @@ class RenderBridge(QObject):
         old_path = env.value("PYTHONPATH", "")
         env.insert("PYTHONPATH", parent + (os.pathsep + old_path if old_path else ""))
 
-        proc = QProcess(self)
-        proc.setProgram(render_python())
-        proc.setArguments(self._build_args(ticket))
-        proc.setProcessEnvironment(env)
-        proc.readyReadStandardOutput.connect(lambda: self._read_stdout(proc, ticket))
-        proc.readyReadStandardError.connect(lambda: self._read_stderr(proc))
-        proc.errorOccurred.connect(
-            lambda err, _p=proc, _t=ticket: self._on_error(_p, _t, err)
-        )
-        proc.finished.connect(
-            lambda code, status, _p=proc, _t=ticket: self._on_finished(
-                _p, _t, code, status
+        args, manifest = self._build_args(ticket)
+        try:
+            proc = QProcess(self)
+            proc.setProgram(render_python())
+            proc.setArguments(args)
+            proc.setProcessEnvironment(env)
+            self._manifest = manifest
+            self._proc_state[proc] = {
+                "stdout": b"",
+                "stderr": b"",
+                "manifest": manifest,
+            }
+            proc.readyReadStandardOutput.connect(lambda: self._read_stdout(proc, ticket))
+            proc.readyReadStandardError.connect(lambda: self._read_stderr(proc))
+            proc.errorOccurred.connect(
+                lambda err, _p=proc, _t=ticket: self._on_error(_p, _t, err)
             )
-        )
-        with self._lock:
-            self._process = proc
-        proc.start()
-        self.spawned += 1
-        log.info(
-            "渲染子进程已启动（%s）：%s",
-            render_python(),
-            ticket.out_paths(),
-        )
+            proc.finished.connect(
+                lambda code, status, _p=proc, _t=ticket: self._on_finished(
+                    _p, _t, code, status
+                )
+            )
+            with self._lock:
+                self._process = proc
+            proc.start()
+            self.spawned += 1
+            log.info(
+                "渲染子进程已启动（%s）：%s",
+                render_python(),
+                ticket.out_paths(),
+            )
+        except Exception:
+            if manifest is not None:
+                try:
+                    manifest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if self._manifest == manifest:
+                    self._manifest = None
+            raise
 
     # ------------------------------------------------------------------
     def _read_stdout(self, proc: QProcess, ticket: RenderTicket) -> None:
-        self._stdout_buf += bytes(proc.readAllStandardOutput())
-        while b"\n" in self._stdout_buf:
-            line, self._stdout_buf = self._stdout_buf.split(b"\n", 1)
+        state = self._proc_state.get(proc)
+        if state is None:
+            return
+        buf = state["stdout"] + bytes(proc.readAllStandardOutput())
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
             if not line.strip():
                 continue
             try:
@@ -326,9 +452,13 @@ class RenderBridge(QObject):
                 ticket.result = obj
             elif kind == "error":
                 ticket.error = str(obj.get("message", "渲染失败"))
+        state["stdout"] = buf
 
     def _read_stderr(self, proc: QProcess) -> None:
-        self._stderr_buf += bytes(proc.readAllStandardError())
+        state = self._proc_state.get(proc)
+        if state is None:
+            return
+        state["stderr"] += bytes(proc.readAllStandardError())
 
     def _on_error(self, proc: QProcess, ticket: RenderTicket, err) -> None:
         # FailedToStart / Crashed 都会走到这里；正常退出不进此分支。
@@ -346,6 +476,7 @@ class RenderBridge(QObject):
         status: QProcess.ExitStatus,
     ) -> None:
         self._read_stdout(proc, ticket)
+        self._read_stderr(proc)
         self._finalize(proc, ticket, code, status)
 
     def _finalize(
@@ -355,33 +486,40 @@ class RenderBridge(QObject):
         code: int,
         status: QProcess.ExitStatus,
     ) -> None:
-        stderr = self._stderr_buf.decode("utf-8", "replace").strip()
-        if self._manifest is not None:
+        state = self._proc_state.pop(proc, None)
+        stderr_bytes = state["stderr"] if state is not None else b""
+        manifest = state["manifest"] if state is not None else None
+        stderr = stderr_bytes.decode("utf-8", "replace").strip()
+        if manifest is not None:
             try:
-                self._manifest.unlink()
+                manifest.unlink()
             except OSError:
                 pass
-            self._manifest = None
+            if self._manifest == manifest:
+                self._manifest = None
         with self._lock:
             if self._process is proc:
                 self._process = None
             if self._ticket is ticket:
                 self._ticket = None
 
-        if ticket.done.is_set():
+        already_done = ticket.done.is_set()
+        if not already_done:
+            if ticket.killed:
+                ticket.error = ticket.error or "渲染已取消"
+            elif ticket.error is None:
+                if code != 0 or status != QProcess.ExitStatus.NormalExit:
+                    detail = stderr.splitlines()[-1] if stderr else f"exit={code}"
+                    ticket.error = f"渲染子进程异常退出：{detail}"
+                elif ticket.result is None:
+                    ticket.error = "渲染子进程没有返回结果"
+            ticket.done.set()
+            if ticket.result is not None and not ticket.error:
+                key = self._cache_key(ticket)
+                if key and ticket.results:
+                    self._cache[key] = list(ticket.results)
             self.finished.emit(ticket)
-            return
-        if ticket.killed:
-            ticket.error = ticket.error or "渲染已取消"
-        elif ticket.error is None:
-            if code != 0 or status != QProcess.ExitStatus.NormalExit:
-                detail = stderr.splitlines()[-1] if stderr else f"exit={code}"
-                ticket.error = f"渲染子进程异常退出：{detail}"
-            elif ticket.result is None:
-                ticket.error = "渲染子进程没有返回结果"
-        ticket.done.set()
-        if ticket.result is not None and not ticket.error:
-            key = self._cache_key(ticket)
-            if key and ticket.results:
-                self._cache[key] = list(ticket.results)
-        self.finished.emit(ticket)
+        try:
+            proc.deleteLater()
+        except RuntimeError:
+            pass

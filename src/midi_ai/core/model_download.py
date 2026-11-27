@@ -30,6 +30,7 @@ import importlib
 import os
 import pathlib
 import shutil
+import socket
 import ssl
 import threading
 import time
@@ -212,10 +213,14 @@ def _report(progress: Progress | None, ratio: float, text: str) -> None:
         log.debug("下载进度回调异常", exc_info=True)
 
 
-def sha256_of(path: os.PathLike | str) -> str:
+def sha256_of(
+    path: os.PathLike | str,
+    stop_event: threading.Event | None = None,
+) -> str:
     digest = hashlib.sha256()
     with pathlib.Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(_CHUNK), b""):
+            _check_stop(stop_event)
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -364,7 +369,9 @@ def _open_with_fallback(
                 if loc:
                     if hop >= _MAX_REDIRECTS:
                         raise ModelDownloadError("重定向次数过多") from exc
-                    next_url = urllib.parse.urljoin(current_url, loc.strip())
+                    next_url = urllib.parse.urljoin(
+                        current_url, loc.strip().replace(" ", "%20")
+                    )
                     prev_host = _url_host(current_url)
                     next_host = _url_host(next_url)
                     if next_host != prev_host:
@@ -390,7 +397,7 @@ def _set_response_timeout(response, timeout: int) -> None:  # noqa: ANN001
 
 
 def _close_response_quietly(response) -> None:  # noqa: ANN001
-    """安静关闭响应及其底层 socket，用于取消 / 切源时立即唤醒阻塞读。"""
+    """安静关闭响应（应在拥有该 response 的工作线程内调用）。"""
     try:
         raw_sock = getattr(getattr(response, "fp", None), "raw", None)
         sock = getattr(raw_sock, "_sock", None)
@@ -404,11 +411,47 @@ def _close_response_quietly(response) -> None:  # noqa: ANN001
         pass
 
 
+def _abort_response_socket(response) -> None:  # noqa: ANN001
+    """跨线程毫秒级中断阻塞读：shutdown + _real_close，绝不跨线程调用 response.close() 死锁 BufferedReader。"""
+    try:
+        raw_sock = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw_sock, "_sock", None)
+        if sock is None:
+            return
+        try:
+            if hasattr(sock, "shutdown"):
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        real_close = getattr(socket.socket, "_real_close", None)
+        if callable(real_close):
+            real_close(sock)
+        elif hasattr(sock, "close"):
+            sock.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Windows 下短暂文件锁（杀软扫描等）时带退避重试的原子替换。"""
+    last_err: OSError | None = None
+    for i in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.08 * (i + 1))
+    if last_err is not None:
+        raise last_err
+
+
 class _SpeedTracker:
     """线程安全的滑动窗口速率统计器，用于实时速率显示与慢源自动切换。"""
 
     def __init__(self, max_window: float = 25.0) -> None:
         self._max_window = max(5.0, float(max_window))
+        self._lock = threading.Lock()
         self._samples: collections.deque[tuple[float, int]] = collections.deque()
         self.first_byte_at: float | None = None
         self.total_bytes: int = 0
@@ -417,31 +460,34 @@ class _SpeedTracker:
         if n_bytes <= 0:
             return
         ts = time.monotonic() if now is None else now
-        if self.first_byte_at is None:
-            self.first_byte_at = ts
-        self.total_bytes += n_bytes
-        self._samples.append((ts, n_bytes))
-        cutoff = ts - self._max_window
-        while self._samples and self._samples[0][0] < cutoff:
-            self._samples.popleft()
+        with self._lock:
+            if self.first_byte_at is None:
+                self.first_byte_at = ts
+            self.total_bytes += n_bytes
+            self._samples.append((ts, n_bytes))
+            cutoff = ts - self._max_window
+            while self._samples and self._samples[0][0] < cutoff:
+                self._samples.popleft()
 
     def overall_bps(self, now: float | None = None) -> float:
-        if self.first_byte_at is None or self.total_bytes <= 0:
-            return 0.0
         ts = time.monotonic() if now is None else now
-        return self.total_bytes / max(0.25, ts - self.first_byte_at)
+        with self._lock:
+            if self.first_byte_at is None or self.total_bytes <= 0:
+                return 0.0
+            return self.total_bytes / max(0.25, ts - self.first_byte_at)
 
     def recent_bps(self, window: float = 4.0, now: float | None = None) -> float:
-        if self.first_byte_at is None:
-            return 0.0
         ts = time.monotonic() if now is None else now
         cutoff = ts - window
-        total = 0
-        for sample_ts, n in self._samples:
-            if sample_ts >= cutoff:
-                total += n
-        elapsed = max(0.25, min(window, ts - self.first_byte_at))
-        return total / elapsed
+        with self._lock:
+            if self.first_byte_at is None:
+                return 0.0
+            total = 0
+            for sample_ts, n in self._samples:
+                if sample_ts >= cutoff:
+                    total += n
+            elapsed = max(0.25, min(window, ts - self.first_byte_at))
+            return total / elapsed
 
     def is_slow(
         self,
@@ -450,13 +496,24 @@ class _SpeedTracker:
         window_seconds: float,
         now: float | None = None,
     ) -> tuple[bool, float]:
-        if threshold_bps <= 0 or self.first_byte_at is None:
+        if threshold_bps <= 0:
             return False, 0.0
         ts = time.monotonic() if now is None else now
-        if (ts - self.first_byte_at) < grace_seconds:
-            return False, 0.0
-        recent = self.recent_bps(window_seconds, ts)
-        overall = self.overall_bps(ts)
+        with self._lock:
+            if self.first_byte_at is None or (ts - self.first_byte_at) < grace_seconds:
+                return False, 0.0
+            cutoff = ts - window_seconds
+            total = 0
+            for sample_ts, n in self._samples:
+                if sample_ts >= cutoff:
+                    total += n
+            elapsed = max(0.25, min(window_seconds, ts - self.first_byte_at))
+            recent = total / elapsed
+            overall = (
+                self.total_bytes / max(0.25, ts - self.first_byte_at)
+                if self.total_bytes > 0
+                else 0.0
+            )
         # 仅当「近期窗口速度」与「整段平均速度」同时低于阈值才判为慢源，
         # 避免高速源在末尾因单分片短暂抖动被误杀并触发从 0 重下。
         return (recent < threshold_bps and overall < threshold_bps), recent
@@ -594,7 +651,7 @@ def _download_parallel(
         with lock:
             resps = list(active_responses)
         for resp in resps:
-            _close_response_quietly(resp)
+            _abort_response_socket(resp)
 
     def _refresh_cdn_url(failed_target: str, probe_start: int) -> str:
         with resolve_lock:
@@ -664,9 +721,13 @@ def _download_parallel(
                     raise _ParallelUnsupported(
                         f"服务器返回 HTTP {status}，切回单线程下载"
                     )
-                cr_start, _cr_total = _parse_content_range(
+                cr_start, cr_total = _parse_content_range(
                     resp.headers.get("Content-Range")
                 )
+                if cr_total > 0 and cr_total != total:
+                    raise _ParallelUnsupported(
+                        f"分片总长变化（期望 {total}，实际 {cr_total}），切回单线程下载"
+                    )
                 if cr_start is not None and cr_start != start:
                     raise _ParallelUnsupported(
                         f"分片起始偏移不符（期望 {start}，实际 {cr_start}），切回单线程下载"
@@ -682,7 +743,14 @@ def _download_parallel(
                     piece = read_fn(_CHUNK)
                     if not piece:
                         break
+                    if abort_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                        abort_event.set()
+                        return
                     buf.extend(piece)
+                    if len(buf) > expected_len:
+                        raise _ParallelUnsupported(
+                            f"分片 #{idx} 长度超出预期（>{expected_len}），切回单线程下载"
+                        )
                     n = len(piece)
                     now_piece = time.monotonic()
                     with lock:
@@ -974,10 +1042,26 @@ def download_url(
             )
         )
         try:
-            # 残片其实已经完整（上次收完但校验前被打断）：直接校验落盘，避免 416。
+            # 超长残片直接清理重下，避免构造 bytes=500-400 的倒置 Range
+            if expected_size and req_offset > int(expected_size):
+                discard_part(dest)
+                req_offset = 0
+                try:
+                    if part.exists():
+                        req_offset = part.stat().st_size
+                except OSError:
+                    req_offset = 0
+            # 残片其实已经完整（上次收完但校验前被打断）：先验 SHA256 再原子落盘
             if req_offset and expected_size and req_offset == expected_size:
                 _verify_part(part, dest, req_offset, expected_size, expected_size)
-                os.replace(part, dest)
+                digest = sha256_of(part, stop_event=stop_event)
+                if expected_sha256 and digest.lower() != expected_sha256.lower():
+                    discard_part(dest)
+                    raise ModelDownloadError(
+                        f"SHA256 校验失败（期望 {expected_sha256[:12]}…，实际 {digest[:12]}…）"
+                    )
+                _replace_with_retry(part, dest)
+                final_digest = digest
                 finished = True
                 break
 
@@ -1009,6 +1093,20 @@ def download_url(
                     force_single_stream = True
                     continue
                 if exc.code == 416 and req_offset:
+                    cr_416 = exc.headers.get("Content-Range") if exc.headers else None
+                    _s416, total_416 = _parse_content_range(cr_416)
+                    if total_416 > 0 and req_offset == total_416:
+                        _verify_part(part, dest, req_offset, total_416, expected_size)
+                        digest = sha256_of(part, stop_event=stop_event)
+                        if expected_sha256 and digest.lower() != expected_sha256.lower():
+                            discard_part(dest)
+                            raise ModelDownloadError(
+                                f"SHA256 校验失败（期望 {expected_sha256[:12]}…，实际 {digest[:12]}…）"
+                            )
+                        _replace_with_retry(part, dest)
+                        final_digest = digest
+                        finished = True
+                        break
                     if previous and previous != url:
                         # 跨镜像续传收到 416：不破坏原镜像残片，直接切下一个镜像
                         raise _CorruptDownload("备用镜像不支持从当前偏移续传") from exc
@@ -1025,8 +1123,21 @@ def download_url(
             except Exception as exc:  # noqa: BLE001
                 raise ModelDownloadError(f"连接失败：{exc}") from exc
 
-            # 连接成功后再把 socket 读取超时恢复为完整的 timeout，覆盖大文件慢分块。
-            _set_response_timeout(response, timeout)
+            # 单流使用 2s 短 socket 超时轮询，以便取消信号至多 2s 内立即响应
+            poll_slice = min(float(timeout), 2.0) if stop_event is not None else float(timeout)
+            _set_response_timeout(response, int(max(1, round(poll_slice))))
+
+            def _read_with_cancel(resp_obj, read_fn_inner):  # noqa: ANN001
+                elapsed_wait = 0.0
+                while True:
+                    _check_stop(stop_event)
+                    try:
+                        return read_fn_inner(_CHUNK)
+                    except (TimeoutError, socket.timeout) as t_exc:
+                        elapsed_wait += poll_slice
+                        _check_stop(stop_event)
+                        if elapsed_wait >= float(timeout):
+                            raise t_exc
 
             final_url = response.geturl() if hasattr(response, "geturl") else url
             is_bounded_206 = False
@@ -1038,6 +1149,9 @@ def download_url(
                     length = 0
                 cr_start, cr_total = _parse_content_range(
                     response.headers.get("Content-Range"))
+                if allow_parallel and status == 206 and cr_total <= 0:
+                    force_single_stream = True
+                    continue
                 is_bounded_206 = (
                     allow_parallel
                     and status == 206
@@ -1047,7 +1161,8 @@ def download_url(
 
                 if is_bounded_206:
                     if expected_size and cr_total != int(expected_size):
-                        discard_part(dest)
+                        if req_offset == 0:
+                            discard_part(dest)
                         raise _CorruptDownload(
                             f"远端文件大小异常（{cr_total:,} 字节，应为 {int(expected_size):,} 字节）"
                         )
@@ -1060,7 +1175,7 @@ def download_url(
                     with part.open(mode) as fh:
                         while True:
                             _check_stop(stop_event)
-                            chunk = read_fn(_CHUNK)
+                            chunk = _read_with_cancel(response, read_fn)
                             if not chunk:
                                 break
                             got_body = True
@@ -1093,8 +1208,18 @@ def download_url(
                         mode = "ab"
                         done = req_offset
                         total = cr_total or (req_offset + length if length else 0)
+                    elif req_offset and status == 206 and cr_start is not None and cr_start != req_offset and cr_start != 0:
+                        raise _CorruptDownload(
+                            f"分片起始偏移不匹配（期望 {req_offset}，实际 {cr_start}）"
+                        )
                     else:
-                        # 不支持续传、返回起始偏移不符或换源重下：此时新源已连通，安全覆写残片
+                        if expected_size and length and length != int(expected_size):
+                            if req_offset == 0:
+                                discard_part(dest)
+                            raise _CorruptDownload(
+                                f"远端文件大小异常（{length:,} 字节，应为 {int(expected_size):,} 字节）"
+                            )
+                        # 不支持续传或从 0 全量重下：此时已核对大小并保护好已有续传断点
                         mode = "wb"
                         done = 0
                         total = length
@@ -1109,7 +1234,7 @@ def download_url(
                     with part.open(mode) as fh:
                         while True:
                             _check_stop(stop_event)
-                            chunk = read_fn(_CHUNK)
+                            chunk = _read_with_cancel(response, read_fn)
                             if not chunk:
                                 break
                             got_body = True
@@ -1181,7 +1306,15 @@ def download_url(
                 parallel_added[0] = 0
 
             _verify_part(part, dest, done, total, expected_size)
-            os.replace(part, dest)
+            if expected_sha256:
+                _report(progress, 0.999, "校验文件完整性…")
+            final_digest = sha256_of(part, stop_event=stop_event)
+            if expected_sha256 and final_digest.lower() != expected_sha256.lower():
+                discard_part(dest)
+                raise ModelDownloadError(
+                    f"SHA256 校验失败（期望 {expected_sha256[:12]}…，实际 {final_digest[:12]}…）"
+                )
+            _replace_with_retry(part, dest)
             finished = True
             break
         except ModelDownloadCancelled:
@@ -1201,6 +1334,9 @@ def download_url(
             log.warning("下载 %s 校验失败，切换下载源：%s", url, exc)
             break
         except BaseException as exc:  # noqa: BLE001 - 保留 .part 供下次续传
+            if stop_event is not None and stop_event.is_set():
+                discard_part(dest)
+                raise ModelDownloadCancelled("下载已取消") from exc
             last_error = exc
             delta_written = session_bytes + parallel_added[0]
             progressed = delta_written > 0
@@ -1242,22 +1378,10 @@ def download_url(
     except OSError:
         pass
 
-    if expected_sha256:
-        _report(progress, 0.999, "校验文件完整性…")
-    digest = sha256_of(dest)
-    if expected_sha256 and digest.lower() != expected_sha256.lower():
-        discard_part(dest)
-        try:
-            dest.unlink()
-        except OSError:
-            pass
-        raise ModelDownloadError(
-            f"SHA256 校验失败（期望 {expected_sha256[:12]}…，实际 {digest[:12]}…）")
-
     _report(progress, 1.0, dest.name)
     return DownloadOutcome(
         key="", path=dest, source=f"url:{url}",
-        size=dest.stat().st_size, sha256=digest)
+        size=dest.stat().st_size, sha256=final_digest)
 
 
 def copy_from_package(
@@ -1383,11 +1507,20 @@ def _download_single_target(
     if dest.is_file():
         ok, reason = _target_complete(dest, expected_size)
         if ok:
-            _report(progress, 1.0, dest.name)
-            return DownloadOutcome(
-                key="", path=dest, source="cached",
-                size=dest.stat().st_size, sha256=sha256_of(dest))
-        _salvage_incomplete_target(dest, expected_size, reason)
+            digest = sha256_of(dest, stop_event=stop_event)
+            if expected_sha256 and digest.lower() != expected_sha256.lower():
+                log.warning("已存在模型文件 %s SHA256 不匹配，重新下载", dest)
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            else:
+                _report(progress, 1.0, dest.name)
+                return DownloadOutcome(
+                    key="", path=dest, source="cached",
+                    size=dest.stat().st_size, sha256=digest)
+        else:
+            _salvage_incomplete_target(dest, expected_size, reason)
 
     errors: list[str] = []
     outcome: DownloadOutcome | None = None
@@ -1401,7 +1534,7 @@ def _download_single_target(
 
     slow_candidates: list[tuple[float, str]] = []
     for idx, url in enumerate(ordered_urls):
-        has_more = idx < len(ordered_urls) - 1
+        has_more = (idx < len(ordered_urls) - 1) or bool(slow_candidates)
         slow_limit = (
             SLOW_ABORT_BYTES_PER_SEC
             if (has_more and _is_real_urlopen() and SLOW_ABORT_BYTES_PER_SEC > 0)

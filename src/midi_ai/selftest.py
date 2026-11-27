@@ -248,6 +248,12 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
         from .gui.main_window import MainWindow
         from .gui.state import AppState
 
+        import shutil
+        import tempfile
+
+        tmp: pathlib.Path | None = None
+        window = None
+        tm = None
         app = QApplication.instance() or QApplication(["MIDI AI Studio"])
         state = AppState()
         if args.workdir:
@@ -312,18 +318,18 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
                 n = int(getattr(peaks, "size", 0) or 0)
                 check("原曲波形异步计算", n > 0, f"peaks={n}")
 
-                import shutil
-                import tempfile
-
+                from .config import resolve_soundfont
                 from .core.midi_project import MidiNote, MidiProject, MidiTrack
                 from .core.playback import MidiRenderer
                 from .core.separation import Stem
                 from .gui.state import TranscriptionResult
 
                 tmp = pathlib.Path(tempfile.mkdtemp(prefix="gui_selftest_"))
+                sf_path = resolve_soundfont()
+                audio_ext = pathlib.Path(args.audio).suffix or ".wav"
                 stems = []
                 for i, key in enumerate(["drums", "bass", "other", "vocals"]):
-                    p = tmp / f"{i}_{key}.wav"
+                    p = tmp / f"{i}_{key}{audio_ext}"
                     shutil.copy(pathlib.Path(args.audio), p)
                     stems.append(
                         Stem(key=key, name=key, path=p, duration=20.0,
@@ -339,8 +345,8 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
                 midi_path = tmp / "a.mid"
                 proj.save(midi_path)
                 render = tmp / "a.wav"
-                MidiRenderer().render(midi_path, render)
-                track_paths = MidiRenderer().render_tracks(proj, tmp / "tracks")
+                MidiRenderer(sf_path).render(midi_path, render)
+                track_paths = MidiRenderer(sf_path).render_tracks(proj, tmp / "tracks")
                 result = TranscriptionResult(
                     task_id="t0", engine="transkun", source="original",
                     project=proj, midi_path=midi_path, render_path=render,
@@ -515,7 +521,7 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
                 # ---- 跨歌曲 MIDI 归属：切歌不得串用 ----
                 # 用真实鼠标点击文件行，而不是直调 _set_active：信号链断掉时
                 # 直调测试仍然全绿，而用户点击依旧串用（本轮问题的根源）。
-                audio_b = tmp / "b.wav"
+                audio_b = tmp / f"b{audio_ext}"
                 shutil.copy(pathlib.Path(args.audio), audio_b)
                 item_b = state.add_file(probe_audio(audio_b))
                 app.processEvents()
@@ -564,7 +570,7 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
                 midi_b = tmp / "b.mid"
                 proj_b.save(midi_b)
                 render_b = tmp / "b_render.wav"
-                MidiRenderer().render(midi_b, render_b)
+                MidiRenderer(sf_path).render(midi_b, render_b)
                 result_b = TranscriptionResult(
                     task_id="tb", engine="transkun", source="original",
                     project=proj_b, midi_path=midi_b, render_path=render_b,
@@ -620,13 +626,29 @@ def run_gui_selftest(argv: list[str] | None = None) -> int:
 
         check("模型页当前没有进行中的下载",
               not any(r.downloading for r in mp._rows.values()))
-
-        tm.shutdown()
     except Exception as exc:  # noqa: BLE001
         import traceback
 
         traceback.print_exc()
         check("GUI 自检异常", False, f"{type(exc).__name__}: {exc}")
+    finally:
+        if window is not None:
+            try:
+                window._workspace._stop_playback()
+            except Exception:
+                pass
+            try:
+                window.close()
+                app.processEvents()
+            except Exception:
+                pass
+        if tm is not None:
+            try:
+                tm.shutdown()
+            except Exception:
+                pass
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     ok = bool(checks) and all(c["ok"] for c in checks)
     result = {"ok": ok, "platform": args.platform, "checks": checks}

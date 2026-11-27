@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import bisect
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -82,6 +83,8 @@ class _RollCanvas(QWidget):
         # 滚动位置 / 音域 / 视口尺寸变化时重新生成，播放头每帧单独贴出。
         self._bg_pixmap: QPixmap | None = None
         self._cache_key: tuple | None = None
+        # 音轨按起点排序后的二分索引缓存：track_idx -> (id(notes), len(notes), sorted_notes, starts, prefix_max_end)
+        self._track_index: dict[int, tuple[int, int, list, list[float], list[float]]] = {}
         self.setMouseTracking(True)
 
     # ------------------------------------------------------------------
@@ -89,6 +92,7 @@ class _RollCanvas(QWidget):
     # ------------------------------------------------------------------
     def set_project(self, project) -> None:
         self._project = project
+        self._track_index.clear()
         if project is not None:
             palette = list(TRACK_PALETTE)
             self._track_colors = {
@@ -136,7 +140,10 @@ class _RollCanvas(QWidget):
 
     def set_time_total(self, seconds: float) -> None:
         """设置全局时间轴时长（原曲 / MIDI 的最大值）。"""
-        self._time_total = max(0.0, float(seconds)) or None
+        val = float(seconds or 0.0)
+        if val != val or val == float("inf") or val == float("-inf"):
+            val = 0.0
+        self._time_total = max(0.0, val) or None
         self.update()
 
     def set_position(self, seconds: float) -> None:
@@ -146,10 +153,11 @@ class _RollCanvas(QWidget):
         old_x = self.x_of(self._position)
         self._position = new
         new_x = self.x_of(new)
-        # 世界条带模式下静态层不重绘，只刷新播放头扫过的脏矩形（省掉整幅贴图）。
-        if self._use_world_strip() and abs(new_x - old_x) <= self.width():
-            x0 = max(0, int(min(old_x, new_x)) - 3)
-            x1 = min(self.width(), int(max(old_x, new_x)) + 4)
+        # 世界条带或已缓存视口模式下局部刷新播放头扫过的脏矩形；拖动圆点手柄额外留足半径余量
+        if self._bg_pixmap is not None and abs(new_x - old_x) <= self.width():
+            pad = 7 if self._dragging_playhead else 4
+            x0 = max(0, int(min(old_x, new_x)) - pad)
+            x1 = min(self.width(), int(max(old_x, new_x)) + pad + 1)
             if x1 > x0:
                 self.update(x0, 0, x1 - x0, self.height())
                 return
@@ -314,6 +322,43 @@ class _RollCanvas(QWidget):
         """丢弃静态背景缓存（重新导入 / 清空工程 / 切换结果时调用）。"""
         self._bg_pixmap = None
         self._cache_key = None
+        self._track_index.clear()
+
+    def _get_track_index(
+        self, ti: int, track
+    ) -> tuple[list, list[float], list[float]]:
+        """返回音轨按 start 排序后的二分裁剪索引，并随 list 变更自动重建。"""
+        notes = track.notes
+        nid = id(notes)
+        nlen = len(notes)
+        cached = self._track_index.get(ti)
+        if cached is not None and cached[0] == nid and cached[1] == nlen:
+            return cached[2], cached[3], cached[4]
+        sorted_notes = sorted(notes, key=lambda n: n.start)
+        starts: list[float] = []
+        prefix_max_end: list[float] = []
+        max_end = 0.0
+        for n in sorted_notes:
+            starts.append(n.start)
+            eff_end = n.end if n.end > n.start + 0.02 else n.start + 0.02
+            if eff_end > max_end:
+                max_end = eff_end
+            prefix_max_end.append(max_end)
+        self._track_index[ti] = (nid, nlen, sorted_notes, starts, prefix_max_end)
+        return sorted_notes, starts, prefix_max_end
+
+    def _visible_notes_for_range(
+        self, ti: int, track, t_lo: float, t_hi: float
+    ) -> list:
+        """O(log N + K) 返回与时间区间 [t_lo, t_hi] 相交的音符。"""
+        sorted_notes, starts, prefix_max_end = self._get_track_index(ti, track)
+        if not sorted_notes:
+            return []
+        right_idx = bisect.bisect_right(starts, t_hi)
+        if right_idx <= 0:
+            return []
+        left_idx = bisect.bisect_right(prefix_max_end, t_lo, 0, right_idx)
+        return sorted_notes[left_idx:right_idx]
 
     def _static_cache_key(self) -> tuple:
         """静态背景的唯一标识。
@@ -329,6 +374,7 @@ class _RollCanvas(QWidget):
             scroll_key = ("view", round(self._scroll, 8))
         return (
             id(project),
+            round(self.total_seconds(), 4),
             self._bpm,
             self._beats_per_bar,
             self._pitch_lo,
@@ -337,13 +383,13 @@ class _RollCanvas(QWidget):
             scroll_key,
             self.width(),
             self.height(),
-            int(round(self.devicePixelRatioF())),
+            round(float(self.devicePixelRatioF()), 3),
             0 if project is None else sum(len(t.notes) for t in project.tracks),
         )
 
-    # 世界条带最大逻辑像素宽：超长工程（高倍率 × 长时长）回退到按视口重绘，
-    # 避免为一张几十 MB 的位图付内存代价。
-    _WORLD_STRIP_MAX_PX = 16000.0
+    # 世界条带最大物理像素宽：防止高 DPI 下分配巨型位图，超长工程回退按视口二分裁剪绘制。
+    _WORLD_STRIP_MAX_PX = 12000.0
+    _WORLD_STRIP_MAX_PHYS_PX = 12000.0
 
     def _px_per_sec(self) -> float:
         """每秒占多少逻辑像素（由 zoom 与内容宽推导）。"""
@@ -380,7 +426,8 @@ class _RollCanvas(QWidget):
         """
         if self._project is None:
             return False
-        return self._world_width() <= self._WORLD_STRIP_MAX_PX
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        return self._world_width() * dpr <= self._WORLD_STRIP_MAX_PHYS_PX
 
     def _new_cache_pixmap(self) -> QPixmap:
         """按当前模式（世界条带 / 视口）创建一张空缓存图。"""
@@ -402,7 +449,6 @@ class _RollCanvas(QWidget):
         ``scroll_offset_px()`` 平移即可，播放跟随滚动不再需要重绘。
         """
         painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         dpr = max(1.0, float(pixmap.devicePixelRatioF()))
         logic_w = max(1.0, pixmap.width() / dpr)
         logic_h = max(1.0, pixmap.height() / dpr)
@@ -418,6 +464,8 @@ class _RollCanvas(QWidget):
             return
 
         total = self.total_seconds() or max(1e-6, float(project.duration))
+        draw_w = self._draw_w()
+        scale = (draw_w * self._zoom / total) if total > 0 else 0.0
         top = 8.0
         bottom = logic_h - 8.0
         draw_h = max(1.0, bottom - top)
@@ -425,6 +473,7 @@ class _RollCanvas(QWidget):
         hi = self._pitch_hi
         span = max(1, hi - lo + 1)
         row_h = draw_h / span
+        h_px = max(2, int(max(2.0, row_h - 2.0)))
 
         if self._use_world_strip():
             # ── 时间网格（世界坐标，整首范围）──
@@ -439,28 +488,38 @@ class _RollCanvas(QWidget):
                         int(_MARGIN), int(y), int(logic_w - _MARGIN), int(y)
                     )
 
-            # ── 音符：只画落在世界范围内的，屏幕外音符直接跳过 ──
+            # ── 音符：循环外预计算缩放因子，避免重复查 project.duration ──
             world_right = logic_w
+            total_notes = sum(len(t.notes) for t in project.tracks)
+            use_rounded = row_h >= 10.0 and total_notes < 1000
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, use_rounded)
             for ti, track in enumerate(project.tracks):
                 color = QColor(self._track_colors.get(ti, COLORS["accent"]))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(color)
                 for note in track.notes:
-                    x0 = self._world_x(note.start)
-                    x1 = self._world_x(note.start + max(0.02, note.duration))
+                    pitch = note.pitch
+                    if pitch < lo or pitch > hi:
+                        continue
+                    x0 = note.start * scale
+                    dur = note.duration
+                    x1 = (note.start + (dur if dur > 0.02 else 0.02)) * scale
                     if x1 <= 0.0 or x0 >= world_right:
                         continue
-                    x0 = max(0.0, x0)
-                    x1 = min(world_right, x1)
-                    y = top + (hi - note.pitch) * row_h + 1.0
-                    h = max(2.0, row_h - 2.0)
-                    painter.drawRoundedRect(
-                        int(x0), int(y), max(2, int(x1 - x0)), int(h), 2, 2
-                    )
+                    if x0 < 0.0:
+                        x0 = 0.0
+                    if x1 > world_right:
+                        x1 = world_right
+                    y = int(top + (hi - pitch) * row_h + 1.0)
+                    w_px = max(2, int(x1 - x0))
+                    if use_rounded:
+                        painter.drawRoundedRect(int(x0), y, w_px, h_px, 2, 2)
+                    else:
+                        painter.drawRect(int(x0), y, w_px, h_px)
             painter.end()
             return
 
-        # ── 回退：超长工程按当前视口重绘（行为与旧版一致）──
+        # ── 回退：超长工程按当前视口二分裁剪重绘 ──
         left = _MARGIN
         right = logic_w - _MARGIN
         self._draw_time_grid(painter, left, right, top, bottom)
@@ -469,19 +528,78 @@ class _RollCanvas(QWidget):
             y = top + (hi - note) * row_h
             if note % 12 == 0:
                 painter.drawLine(int(left), int(y), int(right), int(y))
+
+        scroll_px = self.scroll_offset_px()
+        x_origin = _MARGIN - scroll_px
+        vis_start = self.visible_start()
+        vis_end = vis_start + self.visible_seconds()
+        vis_batches: list[tuple[int, list]] = []
+        vis_count = 0
         for ti, track in enumerate(project.tracks):
+            vis_notes = self._visible_notes_for_range(ti, track, vis_start, vis_end)
+            if vis_notes:
+                vis_batches.append((ti, vis_notes))
+                vis_count += len(vis_notes)
+        use_rounded = row_h >= 10.0 and vis_count < 1000
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, use_rounded)
+        for ti, vis_notes in vis_batches:
             color = QColor(self._track_colors.get(ti, COLORS["accent"]))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
-            for note in track.notes:
-                x0 = self.x_of(note.start)
-                x1 = self.x_of(note.start + max(0.02, note.duration))
-                y = top + (hi - note.pitch) * row_h + 1.0
-                h = max(2.0, row_h - 2.0)
-                painter.drawRoundedRect(
-                    int(x0), int(y), max(2, int(x1 - x0)), int(h), 2, 2
-                )
+            for note in vis_notes:
+                pitch = note.pitch
+                if pitch < lo or pitch > hi:
+                    continue
+                dur = note.duration
+                eff_end = note.end if dur > 0.02 else note.start + 0.02
+                if eff_end < vis_start:
+                    continue
+                x0 = x_origin + note.start * scale
+                x1 = x_origin + eff_end * scale
+                if x1 <= left or x0 >= right:
+                    continue
+                y = int(top + (hi - pitch) * row_h + 1.0)
+                w_px = max(2, int(x1 - x0))
+                if use_rounded:
+                    painter.drawRoundedRect(int(x0), y, w_px, h_px, 2, 2)
+                else:
+                    painter.drawRect(int(x0), y, w_px, h_px)
         painter.end()
+
+    @staticmethod
+    def _blit_pixmap_region(
+        painter: QPainter,
+        pixmap: QPixmap,
+        dst_clip: QRectF,
+        origin_x: float,
+    ) -> None:
+        """仅拷贝与脏区相交的 pixmap 局部物理像素，避免 30 FPS 整幅条带提交。"""
+        if dst_clip.isEmpty() or pixmap.isNull():
+            return
+        dpr = max(1.0, float(pixmap.devicePixelRatioF()))
+        pm_logic_w = pixmap.width() / dpr
+        pm_logic_h = pixmap.height() / dpr
+        src_logic = QRectF(
+            dst_clip.x() - origin_x,
+            dst_clip.y(),
+            dst_clip.width(),
+            dst_clip.height(),
+        ).intersected(QRectF(0.0, 0.0, pm_logic_w, pm_logic_h))
+        if src_logic.isEmpty():
+            return
+        dst_rect = QRectF(
+            origin_x + src_logic.x(),
+            src_logic.y(),
+            src_logic.width(),
+            src_logic.height(),
+        )
+        src_phys = QRectF(
+            src_logic.x() * dpr,
+            src_logic.y() * dpr,
+            src_logic.width() * dpr,
+            src_logic.height() * dpr,
+        )
+        painter.drawPixmap(dst_rect, pixmap, src_phys)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         """贴出静态背景缓存，再单独画一条播放头竖线。
@@ -497,30 +615,25 @@ class _RollCanvas(QWidget):
             or self._cache_key != key
             or self._bg_pixmap.isNull()
         ):
-            dpr = max(1.0, float(self.devicePixelRatioF()))
             pixmap = self._new_cache_pixmap()
             self._render_static_into(pixmap)
             self._bg_pixmap = pixmap
             self._cache_key = key
 
         painter = QPainter(self)
-        # 脏矩形局部刷新时只重画事件区域（播放头跟随的典型场景）
         er = event.rect()
         w, h = self.width(), self.height()
+        dirty = QRectF(er) if (0 < er.width() < w or 0 < er.height() < h) else QRectF(0.0, 0.0, float(w), float(h))
         if 0 < er.width() < w or 0 < er.height() < h:
             painter.setClipRect(er)
         if strip and project is not None:
             # 条带横坐标 = 时间 × 每秒像素；屏幕 x = 内容原点 + 世界 x − 滚动偏移
             src_x = self.scroll_offset_px()
-            painter.fillRect(0, 0, self.width(), self.height(), COLORS["bg"])
-            painter.save()
-            painter.setClipRect(
-                QRectF(_MARGIN, 0.0, self._draw_w(), float(self.height()))
-            )
-            painter.drawPixmap(QPointF(_MARGIN - src_x, 0.0), self._bg_pixmap)
-            painter.restore()
+            painter.fillRect(dirty, COLORS["bg"])
+            clip_rect = QRectF(_MARGIN, 0.0, self._draw_w(), float(h)).intersected(dirty)
+            self._blit_pixmap_region(painter, self._bg_pixmap, clip_rect, _MARGIN - src_x)
         else:
-            painter.drawPixmap(0, 0, self._bg_pixmap)
+            self._blit_pixmap_region(painter, self._bg_pixmap, dirty, 0.0)
         if project is None:
             painter.end()
             return
@@ -576,31 +689,34 @@ class _RollCanvas(QWidget):
         bpm = max(20.0, float(self._bpm))
         beat = 60.0 / bpm
         bar = beat * max(1, self._beats_per_bar)
-        # 每拍占多少像素（考虑缩放）
         total = self.total_seconds()
         if total <= 0:
             return
-        px_per_beat = (beat / total) * self._draw_w() * self._zoom
+        draw_w = self._draw_w()
+        scale = draw_w * self._zoom / total
+        px_per_beat = beat * scale
         px_per_bar = px_per_beat * self._beats_per_bar
 
         if px_per_beat >= 6.0:
-            step, bar_only = beat, True
+            step = beat
         elif px_per_bar >= 6.0:
-            step, bar_only = bar, True
+            step = bar
         else:
-            step, bar_only = bar * 4.0, True
+            step = bar * 4.0
 
         beat_pen = QPen(QColor(_PIANO_GRID), 1)
         bar_pen = QPen(QColor(COLORS["border_strong"]), 1)
-        t = 0.0
-        # 从可视区起点对齐到步长，避免整首循环
+        x_origin = _MARGIN - self.scroll_offset_px()
+        # 从可视区起点对齐到步长，超出右侧立即 break
         start = max(0.0, self.visible_start())
         t = (int(start / step)) * step
         guard = 0
         while t <= total + 1e-9 and guard < 4000:
             guard += 1
-            x = self.x_of(t)
-            if left - 2 <= x <= right + 2:
+            x = x_origin + t * scale
+            if x > right + 2:
+                break
+            if x >= left - 2:
                 is_bar = abs((t / bar) - round(t / bar)) < 1e-6
                 painter.setPen(bar_pen if is_bar else beat_pen)
                 painter.drawLine(int(x), int(top), int(x), int(bottom))
@@ -645,6 +761,14 @@ class _RollCanvas(QWidget):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._dragging_playhead = False
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._dragging_playhead = False
+        super().hideEvent(event)
 
 
 class PianoRoll(QWidget):
@@ -914,15 +1038,13 @@ class PianoRoll(QWidget):
         self.scrollChanged.emit(float(fraction))
 
     def _update_scroll_bar(self) -> None:
-        if self._canvas.zoom() > 1.0:
-            self._scroll_bar.setEnabled(True)
+        enabled = self._canvas.zoom() > 1.0
+        val = int(round(self._canvas.scroll() * 1000)) if enabled else 0
+        if self._scroll_bar.isEnabled() != enabled:
+            self._scroll_bar.setEnabled(enabled)
+        if self._scroll_bar.value() != val:
             self._scroll_bar.blockSignals(True)
-            self._scroll_bar.setValue(int(round(self._canvas.scroll() * 1000)))
-            self._scroll_bar.blockSignals(False)
-        else:
-            self._scroll_bar.setEnabled(False)
-            self._scroll_bar.blockSignals(True)
-            self._scroll_bar.setValue(0)
+            self._scroll_bar.setValue(val)
             self._scroll_bar.blockSignals(False)
 
     # ------------------------------------------------------------------
@@ -937,7 +1059,9 @@ class PianoRoll(QWidget):
 
     def _update_time_label(self) -> None:
         total = self._total_seconds or self._canvas.total_seconds()
-        self._time_label.setText(f"{format_time(self._canvas._position)} / {format_time(total)}")
+        text = f"{format_time(self._canvas._position)} / {format_time(total)}"
+        if self._time_label.text() != text:
+            self._time_label.setText(text)
 
     def _on_progress_pressed(self) -> None:
         self._dragging = True

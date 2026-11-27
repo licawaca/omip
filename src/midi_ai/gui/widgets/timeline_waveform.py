@@ -43,6 +43,7 @@ class TimelineWaveform(QWidget):
         self._cache_base: QPixmap | None = None
         self._cache_played: QPixmap | None = None
         self._cache_key: tuple | None = None
+        self._peaks_rev = 0
 
     def clear_cache(self) -> None:
         """丢弃静态波形缓存（重新导入 / 释放资源时调用）。"""
@@ -54,7 +55,10 @@ class TimelineWaveform(QWidget):
     # 数据
     # ------------------------------------------------------------------
     def set_peaks(self, peaks) -> None:
+        if peaks is self._peaks:
+            return
         self._peaks = peaks
+        self._peaks_rev += 1
         self.update()
 
     def peaks(self):
@@ -62,6 +66,12 @@ class TimelineWaveform(QWidget):
 
     def clear(self) -> None:
         self._peaks = None
+        self._peaks_rev += 1
+        self._playhead_sec = -1.0
+        self._progress_sec = -1.0
+        self._duration = 0.0
+        self._time_total = 0.0
+        self.clear_cache()
         self.update()
 
     def set_duration(self, seconds: float) -> None:
@@ -85,15 +95,17 @@ class TimelineWaveform(QWidget):
             return
         old_x = self._line_x(self._playhead_sec)
         self._playhead_sec = new
-        self._update_line(old_x, self._line_x(new))
+        self._update_playhead_line(old_x, self._line_x(new))
 
     def set_playhead(self, fraction: float) -> None:
         """兼容 ``WaveformView`` 的 0..1 语义（相对全局时间轴）。"""
-        self.set_playhead_seconds(max(0.0, float(fraction)) * self.time_total())
+        frac = float(fraction)
+        self.set_playhead_seconds(-1.0 if frac < 0 else frac * self.time_total())
 
     def set_progress(self, fraction: float) -> None:
         """0..1（相对全局时间轴）的已播放着色分界。"""
-        self.set_progress_seconds(max(0.0, float(fraction)) * self.time_total())
+        frac = float(fraction)
+        self.set_progress_seconds(-1.0 if frac < 0 else frac * self.time_total())
 
     def set_progress_seconds(self, seconds: float) -> None:
         new = float(seconds)
@@ -101,29 +113,41 @@ class TimelineWaveform(QWidget):
             return
         old_x = self._line_x(self._progress_sec)
         self._progress_sec = new
-        self._update_line(old_x, self._line_x(new))
+        self._update_progress_span(old_x, self._line_x(new))
 
     # ------------------------------------------------------------------
     # 局部刷新：播放头 / 进度线每帧只重画扫过的一小条，不整幅贴图
     # ------------------------------------------------------------------
-    def _line_x(self, seconds: float) -> float:
+    def _line_x(self, seconds: float) -> float | None:
         if seconds < 0 or self._sec_per_px <= 0:
-            return -1.0
+            return None
         return self.x_of(seconds)
 
-    def _update_line(self, old_x: float, new_x: float) -> None:
-        if old_x < 0.0 and new_x < 0.0:
+    def _update_playhead_line(self, old_x: float | None, new_x: float | None) -> None:
+        w = self.width()
+        xs = [x for x in (old_x, new_x) if x is not None and -4.0 <= x <= w + 4.0]
+        if not xs:
             return
-        if old_x < 0.0:
-            old_x = new_x
-        if new_x < 0.0:
-            new_x = old_x
-        x0 = max(0, int(min(old_x, new_x)) - 2)
-        x1 = min(self.width(), int(max(old_x, new_x)) + 3)
+        x0 = max(0, int(min(xs)) - 3)
+        x1 = min(w, int(max(xs)) + 4)
         if x1 > x0:
             self.update(x0, 0, x1 - x0, self.height())
-        else:
-            self.update()
+
+    def _update_progress_span(self, old_x: float | None, new_x: float | None) -> None:
+        w = self.width()
+        if w <= 0:
+            return
+        left = _MARGIN
+        right = _MARGIN + self.content_width()
+        a = None if old_x is None else max(left, min(right, old_x))
+        b = None if new_x is None else max(left, min(right, new_x))
+        if a is None and b is None:
+            return
+        lo, hi = (left, b) if a is None else ((left, a) if b is None else (min(a, b), max(a, b)))
+        x0 = max(0, int(lo) - 2)
+        x1 = min(w, int(hi) + 3)
+        if x1 > x0:
+            self.update(x0, 0, x1 - x0, self.height())
 
     def set_view(self, start_seconds: float, sec_per_px: float) -> None:
         """设置可见窗口：起始时间 + 每秒像素（由钢琴卷帘的缩放 / 滚动推导）。"""
@@ -194,17 +218,18 @@ class TimelineWaveform(QWidget):
                 text = f"{minutes:02d}:{int(seconds):02d}"
             painter.drawText(int(x) + 3, ruler_h - 5, text)
 
-    # 世界条带最大逻辑像素宽：超长工程回退按视口重绘，避免巨型位图。
-    _WORLD_STRIP_MAX_PX = 12000.0
+    # 世界条带最大物理像素宽：超长工程回退按视口重绘，避免巨型位图。
+    _WORLD_STRIP_MAX_PX = 10000.0
+    _WORLD_STRIP_MAX_PHYS_PX = 10000.0
 
     def _px_per_sec(self) -> float:
         return 1.0 / self._sec_per_px if self._sec_per_px > 0 else 0.0
 
     def _world_width(self) -> float:
-        duration = self._duration
-        if duration <= 0:
+        total = self.time_total()
+        if total <= 0:
             return max(1.0, float(self.width()))
-        return duration * self._px_per_sec()
+        return total * self._px_per_sec()
 
     def _use_world_strip(self) -> bool:
         """能否把波形预渲染成与滚动无关的「世界条带」。"""
@@ -213,15 +238,10 @@ class TimelineWaveform(QWidget):
             return False
         if self._duration <= 0 or self._sec_per_px <= 0:
             return False
-        return self._world_width() <= self._WORLD_STRIP_MAX_PX
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        return self._world_width() * dpr <= self._WORLD_STRIP_MAX_PHYS_PX
 
     def _static_cache_key(self) -> tuple:
-        """静态波形的唯一标识。
-
-        世界条带模式下**不含 view_start**：滚动只改变贴图偏移，条带本身不变，
-        因此播放跟随滚动不再每帧重建整幅波形；只有数据 / 时长 / 缩放 /
-        几何变化才重绘。
-        """
         peaks = self._peaks
         if self._use_world_strip():
             view_key: tuple = ("strip", round(self._world_width(), 3))
@@ -229,6 +249,7 @@ class TimelineWaveform(QWidget):
             view_key = ("view", round(self._view_start, 4))
         return (
             id(peaks),
+            self._peaks_rev,
             int(getattr(peaks, "size", 0)),
             round(self._duration, 4),
             round(self.time_total(), 4),
@@ -236,7 +257,7 @@ class TimelineWaveform(QWidget):
             round(self._sec_per_px, 8),
             self.width(),
             self.height(),
-            int(round(self.devicePixelRatioF())),
+            round(float(self.devicePixelRatioF()), 3),
         )
 
     def _cache_size(self) -> tuple:
@@ -264,78 +285,107 @@ class TimelineWaveform(QWidget):
         区域实现进度着色。
         """
         painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        dpr = max(1.0, float(pixmap.devicePixelRatioF()))
-        logic_w = max(1.0, pixmap.width() / dpr)
-        logic_h = max(1.0, pixmap.height() / dpr)
-        rect = QRectF(0.0, 0.0, logic_w, logic_h)
-        painter.fillRect(rect, COLORS["surface"])
-        peaks = self._peaks
-        if peaks is None or getattr(peaks, "size", 0) == 0:
-            painter.setPen(QColor(COLORS["text_muted"]))
-            painter.drawText(
-                rect, Qt.AlignmentFlag.AlignCenter, "导入音频后显示原曲波形"
-            )
-            painter.end()
-            return
-
-        ruler_h = 16
-        wave_top = ruler_h
-        wave_bottom = logic_h - 2
-        wave_h = max(1.0, wave_bottom - wave_top)
-
-        duration = self._duration
-        if duration <= 0 or self._sec_per_px <= 0:
-            painter.end()
-            return
-        buckets = int(getattr(peaks, "shape", (0, 0))[0])
-        if buckets <= 0:
-            painter.end()
-            return
-
-        px_per_sec = self._px_per_sec()
-        strip = self._use_world_strip()
-
-        color = QColor(COLORS["accent"] if played else COLORS["waveform"])
-        painter.setPen(QPen(color, 1))
-        mid = wave_top + wave_h / 2.0
-        half = wave_h / 2.0
-
-        # 向量化求每列对应的采样桶，再一次性构建路径（比逐列 drawLine 快得多）
-        if strip:
-            n = min(int(logic_w), max(1, int(round(duration * px_per_sec))))
-            xs = np.arange(n, dtype=np.float64)
-            t_arr = xs / px_per_sec
-        else:
-            x_lo = _MARGIN
-            x_hi = min(logic_w, _MARGIN + int(self.content_width()))
-            if x_hi <= x_lo:
-                painter.end()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            dpr = max(1.0, float(pixmap.devicePixelRatioF()))
+            logic_w = max(1.0, pixmap.width() / dpr)
+            logic_h = max(1.0, pixmap.height() / dpr)
+            rect = QRectF(0.0, 0.0, logic_w, logic_h)
+            painter.fillRect(rect, COLORS["surface"])
+            peaks = self._peaks
+            if peaks is None or getattr(peaks, "size", 0) == 0:
+                painter.setPen(QColor(COLORS["text_muted"]))
+                painter.drawText(
+                    rect, Qt.AlignmentFlag.AlignCenter, "导入音频后显示原曲波形"
+                )
                 return
-            xs = np.arange(x_lo, x_hi, dtype=np.float64)
-            t_arr = self._view_start + (xs - _MARGIN) * self._sec_per_px
-        keep = np.nonzero((t_arr >= 0.0) & (t_arr <= duration))[0]
-        if keep.size:
-            b = (t_arr[keep] / duration * buckets).astype(np.int64)
-            np.clip(b, 0, buckets - 1, out=b)
-            lo = peaks[b, 0].astype(np.float64)
-            hi = peaks[b, 1].astype(np.float64)
-            y0 = mid - hi * half
-            y1 = mid - lo * half
-            y1 = np.where(y1 - y0 < 1.0, y0 + 1.0, y1)
-            path = QPainterPath()
-            for k in range(keep.size):
-                x = float(xs[keep[k]])
-                path.moveTo(x, float(y0[k]))
-                path.lineTo(x, float(y1[k]))
-            painter.drawPath(path)
-        # 刻度尺必须最后画：Qt 的 drawText 会把同一个 painter 的后续路径
-        # 描边拖慢两个数量级（实测 1.7ms → 70ms），所以文字一律排在路径之后。
-        if strip:
-            self._draw_ruler_world(painter, ruler_h, logic_w, px_per_sec)
-        else:
-            self._draw_ruler(painter, ruler_h)
-        painter.end()
+
+            ruler_h = 16
+            wave_top = ruler_h
+            wave_bottom = logic_h - 2
+            wave_h = max(1.0, wave_bottom - wave_top)
+
+            duration = self._duration
+            if duration <= 0 or self._sec_per_px <= 0:
+                return
+            buckets = int(getattr(peaks, "shape", (0, 0))[0])
+            if buckets <= 0:
+                return
+
+            px_per_sec = self._px_per_sec()
+            strip = self._use_world_strip()
+
+            color = QColor(COLORS["accent"] if played else COLORS["waveform"])
+            painter.setPen(QPen(color, 1))
+            mid = wave_top + wave_h / 2.0
+            half = wave_h / 2.0
+
+            if strip:
+                n = min(int(logic_w), max(1, int(round(duration * px_per_sec))))
+                xs = np.arange(n, dtype=np.float64)
+                t_arr = xs / px_per_sec
+            else:
+                x_lo = _MARGIN
+                x_hi = min(logic_w, _MARGIN + int(self.content_width()))
+                if x_hi <= x_lo:
+                    return
+                xs = np.arange(x_lo, x_hi, dtype=np.float64)
+                t_arr = self._view_start + (xs - _MARGIN) * self._sec_per_px
+            keep = np.nonzero((t_arr >= 0.0) & (t_arr <= duration))[0]
+            if keep.size:
+                b = (t_arr[keep] / duration * buckets).astype(np.int64)
+                np.clip(b, 0, buckets - 1, out=b)
+                lo = peaks[b, 0].astype(np.float64)
+                hi = peaks[b, 1].astype(np.float64)
+                y0 = mid - hi * half
+                y1 = mid - lo * half
+                y1 = np.where(y1 - y0 < 1.0, y0 + 1.0, y1)
+                path = QPainterPath()
+                for x, py0, py1 in zip(xs[keep].tolist(), y0.tolist(), y1.tolist()):
+                    path.moveTo(x, py0)
+                    path.lineTo(x, py1)
+                painter.drawPath(path)
+            if strip:
+                self._draw_ruler_world(painter, ruler_h, logic_w, px_per_sec)
+            else:
+                self._draw_ruler(painter, ruler_h)
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _blit_strip(
+        painter: QPainter,
+        pixmap: QPixmap,
+        dst_clip: QRectF,
+        origin_x: float,
+    ) -> None:
+        """按脏区映射物理像素源矩形贴图，避免播放头局部重绘时拷贝整张宽条带。"""
+        if dst_clip.isEmpty() or pixmap.isNull():
+            return
+        dpr = max(1.0, float(pixmap.devicePixelRatioF()))
+        pm_logic_w = pixmap.width() / dpr
+        pm_logic_h = pixmap.height() / dpr
+        src_logic = QRectF(
+            dst_clip.x() - origin_x,
+            dst_clip.y(),
+            dst_clip.width(),
+            dst_clip.height(),
+        ).intersected(QRectF(0.0, 0.0, pm_logic_w, pm_logic_h))
+        if src_logic.isEmpty():
+            return
+        dst_rect = QRectF(
+            origin_x + src_logic.x(),
+            src_logic.y(),
+            src_logic.width(),
+            src_logic.height(),
+        )
+        src_phys = QRectF(
+            src_logic.x() * dpr,
+            src_logic.y() * dpr,
+            src_logic.width() * dpr,
+            src_logic.height() * dpr,
+        )
+        painter.drawPixmap(dst_rect, pixmap, src_phys)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         """贴出缓存背景（含进度裁剪）+ 单独画一条播放头竖线。"""
@@ -354,36 +404,37 @@ class TimelineWaveform(QWidget):
             self._cache_key = key
 
         painter = QPainter(self)
-        # 脏矩形局部刷新时只重画事件区域（播放头跟随的典型场景）
-        er = event.rect()
-        w, h = self.width(), self.height()
-        if 0 < er.width() < w or 0 < er.height() < h:
-            painter.setClipRect(er)
-        strip = self._use_world_strip()
-        src_x = self._view_start * self._px_per_sec() if strip else 0.0
-        offset = QPointF(_MARGIN - src_x, 0.0) if strip else QPointF(0.0, 0.0)
-        painter.fillRect(
-            0, 0, self.width(), self.height(), QColor(COLORS["surface"])
-        )
-        painter.drawPixmap(offset, self._cache_base)
-        # 进度着色：只改裁剪区域，复用「已播放色」整张缓存
-        if self._progress_sec >= 0 and self._sec_per_px > 0:
-            px = int(self.x_of(self._progress_sec))
-            clip_right = min(px, _MARGIN + int(self.content_width()))
-            if clip_right > _MARGIN:
-                painter.save()
-                painter.setClipRect(
-                    QRectF(_MARGIN, 0.0, clip_right - _MARGIN, float(self.height()))
-                )
-                painter.drawPixmap(offset, self._cache_played)
-                painter.restore()
-        # 播放头
-        if self._playhead_sec >= 0:
-            x = self.x_of(self._playhead_sec)
-            if -2 <= x <= self.width() + 2:
-                painter.setPen(QPen(QColor(COLORS["accent"]), 2))
-                painter.drawLine(int(x), 0, int(x), self.height())
-        painter.end()
+        try:
+            er = event.rect()
+            w, h = self.width(), self.height()
+            dirty = QRectF(er) if (0 < er.width() < w or 0 < er.height() < h) else QRectF(0.0, 0.0, float(w), float(h))
+            if 0 < er.width() < w or 0 < er.height() < h:
+                painter.setClipRect(er)
+            strip = self._use_world_strip()
+            src_x = self._view_start * self._px_per_sec() if strip else 0.0
+            origin_x = (_MARGIN - src_x) if strip else 0.0
+            painter.fillRect(dirty, QColor(COLORS["surface"]))
+            base_clip = (
+                QRectF(_MARGIN, 0.0, self.content_width(), float(h)).intersected(dirty)
+                if strip
+                else dirty
+            )
+            self._blit_strip(painter, self._cache_base, base_clip, origin_x)
+            if self._progress_sec >= 0 and self._sec_per_px > 0:
+                px = int(self.x_of(self._progress_sec))
+                clip_right = min(px, _MARGIN + int(self.content_width()))
+                if clip_right > _MARGIN:
+                    played_clip = QRectF(
+                        _MARGIN, 0.0, clip_right - _MARGIN, float(h)
+                    ).intersected(dirty)
+                    self._blit_strip(painter, self._cache_played, played_clip, origin_x)
+            if self._playhead_sec >= 0:
+                x = self.x_of(self._playhead_sec)
+                if -2 <= x <= w + 2:
+                    painter.setPen(QPen(QColor(COLORS["accent"]), 2))
+                    painter.drawLine(int(x), 0, int(x), h)
+        finally:
+            painter.end()
 
     def _draw_ruler_world(
         self,
@@ -393,7 +444,7 @@ class TimelineWaveform(QWidget):
         px_per_sec: float,
     ) -> None:
         """世界坐标下的刻度尺（整首只画一次，与滚动无关）。"""
-        duration = self._duration
+        total = self.time_total() or self._duration
         content_w = max(1.0, self.content_width())
         visible = content_w * self._sec_per_px
         step = self._pick_step(visible)
@@ -401,7 +452,7 @@ class TimelineWaveform(QWidget):
         painter.setBrush(QColor(COLORS["text_muted"]))
         value = 0.0
         guard = 0
-        while value <= duration + 1e-9 and guard < 20000:
+        while value <= total + 1e-9 and guard < 20000:
             guard += 1
             x = value * px_per_sec
             if x > world_right + 2.0:

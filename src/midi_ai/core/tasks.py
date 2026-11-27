@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import atexit
+import math
 import queue
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
@@ -95,37 +97,59 @@ class TaskSignals(QObject):
     task_rejected = Signal(str, str)  # (key, existing_task_id)
 
 
+def _safe_emit(signal: Any, *args: Any) -> None:
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        pass
+    except Exception:  # noqa: BLE001
+        log.debug("任务信号发射异常", exc_info=True)
+
+
 class TaskContext:
     """传给任务函数的上下文。"""
 
     # 后台任务向 UI 发进度信号的最小间隔：防止信号队列拥堵主事件循环
-    _UI_MIN_INTERVAL_S = 0.1
+    _UI_MIN_INTERVAL_S = 0.12
 
     def __init__(self, task: Task, signals: TaskSignals):
         self.task = task
         self.signals = signals
         self._last_emit = 0.0
         self._last_progress = float("nan")
+        self._last_stage = ""
 
     def _emit_throttled(self) -> None:
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_emit < self._UI_MIN_INTERVAL_S:
             return
         self._last_emit = now
-        self.signals.task_updated.emit(self.task.id)
+        _safe_emit(self.signals.task_updated, self.task.id)
 
     def update_progress(self, frac: float, stage: str = "") -> None:
-        frac = -1.0 if frac < 0 else max(0.0, min(1.0, frac))
-        now_changed = abs(frac - self._last_progress) >= 0.005
+        f = float(frac)
+        frac = -1.0 if (not math.isfinite(f) or f < 0) else max(0.0, min(1.0, f))
+        stage_changed = bool(stage) and stage != self._last_stage
         if stage:
             self.task.stage = stage
         self.task.progress = frac
-        # 阶段切换信息量高，立即发；纯进度按 ≥100ms 节流
-        now = time.time()
-        if stage or now_changed or now - self._last_emit >= self._UI_MIN_INTERVAL_S:
+        # 大阶段切换（非 "X/Y 段" 计数）或完成瞬间立即发；高频分段进度按 >=120ms 节流
+        now = time.monotonic()
+        is_major_stage = stage_changed and ("/" not in stage) and ("%" not in stage)
+        progress_changed = abs(frac - self._last_progress) >= 0.005 or (
+            frac != self._last_progress and frac in (0.0, 1.0)
+        )
+        if (
+            self._last_emit == 0.0
+            or frac >= 1.0
+            or is_major_stage
+            or (now - self._last_emit >= self._UI_MIN_INTERVAL_S and (progress_changed or stage_changed))
+        ):
             self._last_emit = now
             self._last_progress = frac
-            self.signals.task_updated.emit(self.task.id)
+            if stage:
+                self._last_stage = stage
+            _safe_emit(self.signals.task_updated, self.task.id)
 
     def set_stage(self, stage: str) -> None:
         if stage == self.task.stage:
@@ -147,7 +171,7 @@ class TaskContext:
             raise TaskCancelled("任务已取消")
 
     def log(self, message: str, level: str = "info") -> None:
-        self.signals.log_message.emit(level, message)
+        _safe_emit(self.signals.log_message, level, message)
 
 
 class _TaskWorker(QThread):
@@ -187,61 +211,72 @@ class _TaskWorker(QThread):
                     task.stage = "失败"
                     task.error = "任务执行器内部异常"
                     task.finished_at = time.time()
-                    mgr.signals.task_finished.emit(task.id)
-                    mgr.signals.task_updated.emit(task.id)
+                    _safe_emit(mgr.signals.task_finished, task.id)
+                    _safe_emit(mgr.signals.task_updated, task.id)
                 except Exception:  # noqa: BLE001
                     log.debug("异常收尾失败", exc_info=True)
 
     def _run_one(self, task: Task, fn: Callable[[TaskContext], Any]) -> None:
         mgr = self.manager
-        if task.cancel_flag or task.state == TaskState.CANCELLED:
-            # 排队期间被取消：不执行。cancel() 已经发过终态信号则只做清理。
-            task.state = TaskState.CANCELLED
-            task.stage = task.stage or "已取消"
-            if task.finished_at is None:
-                task.finished_at = time.time()
-                mgr.signals.task_finished.emit(task.id)
-                mgr.signals.task_updated.emit(task.id)
+        with mgr._lock:
+            if task.cancel_flag or task.state == TaskState.CANCELLED:
+                task.state = TaskState.CANCELLED
+                task.stage = task.stage or "已取消"
+                need_emit = task.finished_at is None
+                if need_emit:
+                    task.finished_at = time.time()
+                cancelled_before_start = True
+            else:
+                need_emit = False
+                cancelled_before_start = False
+                task.state = TaskState.RUNNING
+                task.started_at = time.time()
+                task.progress = -1.0
+                task.stage = "等待中"
+                task.error = ""
+        if cancelled_before_start:
+            if need_emit:
+                _safe_emit(mgr.signals.task_finished, task.id)
+                _safe_emit(mgr.signals.task_updated, task.id)
             log.info("任务排队期间已取消：%s", task.label)
             return
-        task.state = TaskState.RUNNING
-        task.started_at = time.time()
-        task.progress = -1.0
-        task.stage = "等待中"
-        task.error = ""
-        mgr.signals.task_updated.emit(task.id)
+        _safe_emit(mgr.signals.task_updated, task.id)
 
         ctx = TaskContext(task, mgr.signals)
         try:
             result = fn(ctx)
             if task.cancel_flag:
                 raise TaskCancelled("任务已取消")
-            task.result = result
-            task.state = TaskState.DONE
-            task.progress = 1.0
-            task.stage = "已完成"
+            with mgr._lock:
+                task.result = result
+                task.state = TaskState.DONE
+                task.progress = 1.0
+                task.stage = "已完成"
         except TaskCancelled as exc:
-            task.state = TaskState.CANCELLED
-            task.error = str(exc) or "用户取消"
-            task.stage = "已取消"
+            with mgr._lock:
+                task.state = TaskState.CANCELLED
+                task.error = str(exc) or "用户取消"
+                task.stage = "已取消"
             log.info("任务取消：%s", task.label)
         except BaseException as exc:  # noqa: BLE001
-            task.state = TaskState.FAILED
-            task.error = f"{type(exc).__name__}: {exc}"
-            task.stage = "失败"
+            with mgr._lock:
+                task.state = TaskState.FAILED
+                task.error = f"{type(exc).__name__}: {exc}"
+                task.stage = "失败"
             log.error("任务失败：%s | %s", task.label, task.error, exc_info=True)
         finally:
-            task.finished_at = time.time()
-            if task.started_at:
-                task.duration = task.finished_at - task.started_at
+            with mgr._lock:
+                task.finished_at = time.time()
+                if task.started_at:
+                    task.duration = task.finished_at - task.started_at
             if mgr.unload_after_task:
                 try:
                     mgr.model_manager.unload_all()
                 except Exception:
                     log.debug("模型释放失败", exc_info=True)
             # 所有终态都发 task_finished，GUI 才能统一收尾
-            mgr.signals.task_finished.emit(task.id)
-            mgr.signals.task_updated.emit(task.id)
+            _safe_emit(mgr.signals.task_finished, task.id)
+            _safe_emit(mgr.signals.task_updated, task.id)
 
 
 class TaskManager(QObject):
@@ -255,22 +290,31 @@ class TaskManager(QObject):
         self.signals = TaskSignals(self)
         self.model_manager = model_manager or default_model_manager()
         self.unload_after_task = unload_after_task
+        self._lock = threading.RLock()
         self._tasks: dict[str, Task] = {}
         self._order: list[str] = []
         self._seq = 0
         self._worker = _TaskWorker(self)
         self._worker_started = False
-        # 异常退出路径的兜底：Python 解释器/Qt 先于 closeEvent 销毁对象时，
-        # 仍在运行的 QThread 会触发 qFatal（0xC0000409）直接 abort。
+        weak_self = weakref.ref(self)
+
+        def _on_exit() -> None:
+            mgr = weak_self()
+            if mgr is not None:
+                mgr._emergency_stop()
+
+        self._atexit_cb = _on_exit
         try:
-            atexit.register(self._emergency_stop)
+            atexit.register(self._atexit_cb)
         except Exception:  # noqa: BLE001
             pass
 
     def _ensure_worker(self) -> None:
-        if not self._worker_started and not self._worker.isRunning():
-            self._worker.start()
-            self._worker_started = True
+        with self._lock:
+            if not self._worker.isRunning():
+                self._worker._stop_flag = False
+                self._worker.start(QThread.Priority.LowPriority)
+                self._worker_started = True
 
     def _emergency_stop(self) -> None:
         try:
@@ -290,10 +334,11 @@ class TaskManager(QObject):
         """按唯一性键查找仍在排队/运行的任务。"""
         if not key:
             return None
-        for tid in self._order:
-            task = self._tasks.get(tid)
-            if task is not None and task.key == key and task.is_active:
-                return task
+        with self._lock:
+            for tid in list(self._order):
+                task = self._tasks.get(tid)
+                if task is not None and task.key == key and task.is_active:
+                    return task
         return None
 
     def submit(
@@ -311,59 +356,93 @@ class TaskManager(QObject):
         ``TaskConflict``，不会创建第二个任务。检查与插入在同一段同步代码内完成，
         连续点击也只会有一次成功。
         """
-        if key:
-            existing = self.find_active(key)
-            if existing is not None:
-                self.signals.task_rejected.emit(key, existing.id)
-                raise TaskConflict(key, existing)
-        self._seq += 1
-        task = Task(id=f"t{self._seq:04d}", kind=kind, label=label, key=key, meta=dict(meta or {}))
-        self._tasks[task.id] = task
-        self._order.append(task.id)
-        self.signals.task_added.emit(task.id)
+        with self._lock:
+            if key:
+                existing = self.find_active(key)
+                if existing is not None:
+                    existing_id = existing.id
+                    existing_obj = existing
+                    existing_err = TaskConflict(key, existing_obj)
+                else:
+                    existing_err = None
+            else:
+                existing_err = None
+            if existing_err is None:
+                self._seq += 1
+                task = Task(id=f"t{self._seq:04d}", kind=kind, label=label, key=key, meta=dict(meta or {}))
+                self._tasks[task.id] = task
+                self._order.append(task.id)
+        if existing_err is not None:
+            _safe_emit(self.signals.task_rejected, key, existing_err.existing_id)
+            raise existing_err
+        _safe_emit(self.signals.task_added, task.id)
         self._ensure_worker()
         self._worker.submit(task, fn)
         log.info("任务已提交：%s (%s)", label, task.id)
         return task
 
     def cancel(self, task_id: str) -> None:
-        task = self._tasks.get(task_id)
-        if task is None:
-            return
-        if task.state == TaskState.PENDING:
-            task.cancel_flag = True
-            task.state = TaskState.CANCELLED
-            task.stage = "已取消"
-            task.finished_at = time.time()
-            # 立即发终态，GUI 不必等 worker 排到这条任务才恢复按钮
-            self.signals.task_finished.emit(task_id)
-            self.signals.task_updated.emit(task_id)
-        elif task.state == TaskState.RUNNING:
-            task.cancel_flag = True
-            task.stage = "正在取消…"
-            self.signals.task_updated.emit(task_id)
+        emit_finished = False
+        emit_updated = False
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return
+            if task.state == TaskState.PENDING:
+                task.cancel_flag = True
+                task.state = TaskState.CANCELLED
+                task.stage = "已取消"
+                task.finished_at = time.time()
+                emit_finished = True
+                emit_updated = True
+            elif task.state == TaskState.RUNNING:
+                task.cancel_flag = True
+                task.stage = "正在取消…"
+                emit_updated = True
+        # 立即发终态，GUI 不必等 worker 排到这条任务才恢复按钮
+        if emit_finished:
+            _safe_emit(self.signals.task_finished, task_id)
+        if emit_updated:
+            _safe_emit(self.signals.task_updated, task_id)
 
     def cancel_all(self) -> None:
-        for tid in self._order:
+        with self._lock:
+            tids = list(self._order)
+        for tid in tids:
             self.cancel(tid)
 
     def get(self, task_id: str) -> Task | None:
-        return self._tasks.get(task_id)
+        with self._lock:
+            return self._tasks.get(task_id)
 
     def tasks(self) -> list[Task]:
-        return [self._tasks[tid] for tid in self._order]
+        with self._lock:
+            out: list[Task] = []
+            for tid in list(self._order):
+                t = self._tasks.get(tid)
+                if t is not None:
+                    out.append(t)
+            return out
 
     def active_tasks(self) -> list[Task]:
         return [t for t in self.tasks() if t.is_active]
 
     def clear_finished(self) -> None:
-        for tid in list(self._order):
-            t = self._tasks.get(tid)
-            if t and not t.is_active:
-                self._order.remove(tid)
-                self._tasks.pop(tid, None)
+        with self._lock:
+            kept: list[str] = []
+            for tid in self._order:
+                t = self._tasks.get(tid)
+                if t is not None and t.is_active:
+                    kept.append(tid)
+                else:
+                    self._tasks.pop(tid, None)
+            self._order = kept
 
     def shutdown(self) -> None:
+        try:
+            atexit.unregister(self._atexit_cb)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.cancel_all()
         except Exception:  # noqa: BLE001
@@ -378,3 +457,5 @@ class TaskManager(QObject):
                 self._worker.wait(1000)
         except Exception:  # noqa: BLE001 - 关闭路径绝不能抛给 Qt 事件循环
             log.debug("worker 关闭异常", exc_info=True)
+        with self._lock:
+            self._worker_started = False

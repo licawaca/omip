@@ -71,7 +71,19 @@ def process_track(track: MidiTrack, params: PostprocessParams) -> MidiTrack:
     if params.remove_short and params.min_note_duration > 0:
         notes = [n for n in notes if n.duration >= params.min_note_duration]
 
-    # 2) 同音高合并
+    # 2) 量化（先于重叠合并执行，避免量化把相邻同音高音符对齐成重复音）
+    if params.quantize and params.quantize_grid > 0:
+        grid = params.quantize_grid
+        quantized = []
+        for n in notes:
+            start = round(n.start / grid) * grid
+            end = round(n.end / grid) * grid
+            if end <= start:
+                end = start + grid
+            quantized.append(MidiNote(start=start, end=end, pitch=n.pitch, velocity=n.velocity))
+        notes = quantized
+
+    # 3) 同音高合并
     if params.merge_overlaps:
         by_pitch: dict[int, list[MidiNote]] = {}
         for n in notes:
@@ -92,26 +104,16 @@ def process_track(track: MidiTrack, params: PostprocessParams) -> MidiTrack:
             merged.append(cur)
         notes = merged
 
-    # 3) 量化
-    if params.quantize and params.quantize_grid > 0:
-        grid = params.quantize_grid
-        quantized = []
-        for n in notes:
-            start = round(n.start / grid) * grid
-            end = round(n.end / grid) * grid
-            if end <= start:
-                end = start + grid
-            quantized.append(MidiNote(start=start, end=end, pitch=n.pitch, velocity=n.velocity))
-        notes = quantized
-
     # 4) 力度归一
     if params.normalize_velocity and notes:
         vmax = max(n.velocity for n in notes)
         if vmax > 0:
-            scale = params.target_velocity / vmax
+            v_floor = max(1, min(127, int(params.velocity_floor)))
+            v_target = max(1, min(127, int(params.target_velocity)))
+            scale = v_target / vmax
             for n in notes:
                 v = int(round(n.velocity * scale))
-                n.velocity = max(params.velocity_floor, min(127, v))
+                n.velocity = max(v_floor, min(127, v))
 
     notes.sort(key=lambda n: (n.start, n.pitch))
     return MidiTrack(

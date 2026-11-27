@@ -91,9 +91,10 @@ class BpmBox(QWidget):
     def set_value(self, bpm: float | None, *, estimate: bool = False) -> None:
         """程序性写入：不发 ``valueEdited``，也不标记为用户手动值。"""
         self._estimate = bool(estimate) and bpm is not None
+        lo, hi = self._spin.minimum(), self._spin.maximum()
         if bpm is None:
             self._spin.blockSignals(True)
-            self._spin.setValue(BPM_MIN)
+            self._spin.setValue(lo)
             self._spin.blockSignals(False)
             self._spin.setSpecialValueText("—")
             self._spin.setEnabled(False)
@@ -101,7 +102,7 @@ class BpmBox(QWidget):
             return
         self._spin.setEnabled(True)
         self._spin.setSpecialValueText("")
-        value = int(round(max(BPM_MIN, min(BPM_MAX, float(bpm)))))
+        value = int(round(max(lo, min(hi, float(bpm)))))
         if self._spin.value() != value:
             self._spin.blockSignals(True)
             self._spin.setValue(value)
@@ -135,7 +136,8 @@ class BpmBox(QWidget):
 
     def _on_editing_finished(self) -> None:
         # 越界输入由 QSpinBox 自身夹到 [min, max]；这里再兜一次并回写显示
-        value = max(BPM_MIN, min(BPM_MAX, self._spin.value()))
+        lo, hi = self._spin.minimum(), self._spin.maximum()
+        value = max(lo, min(hi, self._spin.value()))
         if value != self._spin.value():
             self._spin.setValue(value)
 

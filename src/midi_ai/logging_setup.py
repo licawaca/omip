@@ -25,7 +25,10 @@ def setup_logging(level: int = logging.INFO, log_to_file: bool = True) -> loggin
     global _configured
     root = logging.getLogger("midi_ai")
     if _configured:
-        root.setLevel(level)
+        root.setLevel(min(logging.DEBUG, level))
+        for handler in root.handlers:
+            if not isinstance(handler, logging.FileHandler):
+                handler.setLevel(level)
         return root
 
     root.setLevel(logging.DEBUG)

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import os
 import pathlib
 import shutil
 import tempfile
@@ -221,6 +222,10 @@ class TranskunTranscriber(Transcriber):
             progress_cb(0.03, "读取音频")
         # 统一走 PCM16 读取：避免 pydub 回落 ffmpeg/ffprobe（打包态 WinError 2）
         fs, audio = read_audio_for_transkun(src)
+        if audio is None or np.asarray(audio).size == 0 or fs <= 0:
+            raise TranscriptionError(f"音频内容为空或采样率无效：{src.name}")
+        if float(params.segment_hop) <= 0.0:
+            raise TranscriptionError(f"非法分段步长：{params.segment_hop}")
 
         if fs != model.fs:
             try:
@@ -243,6 +248,8 @@ class TranskunTranscriber(Transcriber):
             log.debug("转写分段：%d 样本 → %d 段（step=%d, segment=%d）",
                       n_samples, total_segments, step, segment_size)
             counter = {"done": 0}
+            inst_dict = getattr(run_model, "__dict__", {})
+            had_inst_attr = "transcribeFrames" in inst_dict
             orig = run_model.transcribeFrames
 
             def _wrapped(*args, **kwargs):
@@ -267,10 +274,13 @@ class TranskunTranscriber(Transcriber):
                     mergeIncompleteEvent=params.merge_incomplete,
                 )
             finally:
-                try:
-                    delattr(run_model, "transcribeFrames")
-                except Exception:
+                if had_inst_attr:
                     run_model.transcribeFrames = orig  # type: ignore[method-assign]
+                else:
+                    try:
+                        delattr(run_model, "transcribeFrames")
+                    except Exception:
+                        run_model.transcribeFrames = orig  # type: ignore[method-assign]
                 del x_dev
                 empty_cache()
 
@@ -283,6 +293,7 @@ class TranskunTranscriber(Transcriber):
                 log.warning("Transkun CUDA 显存不足，自动切换 CPU 重试：%s", exc)
                 if progress_cb:
                     progress_cb(0.05, "显存不足，已自动切换 CPU 完成转写")
+                model = None
                 self._mm.unload("transkun")
                 empty_cache()
                 cpu_model = self._mm.load_transkun(device="cpu")
@@ -295,13 +306,21 @@ class TranskunTranscriber(Transcriber):
             else:
                 raise TranscriptionError(f"Transkun 推理失败：{exc}") from exc
 
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消转写")
         if not notes:
             log.warning("Transkun 未识别到音符：%s", src)
 
+        tmp_mid = out.with_name(f".{out.name}.{os.getpid()}.tmp.mid")
         try:
             pm = writeMidi(notes, resolution=960)
-            pm.write(str(out))
+            pm.write(str(tmp_mid))
+            os.replace(tmp_mid, out)
         except Exception as exc:
+            try:
+                tmp_mid.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise TranscriptionError(f"Transkun 写出 MIDI 失败：{exc}") from exc
 
         project = MidiProject.from_pretty_midi(pm, source=self.key, name=out.stem)
@@ -399,6 +418,7 @@ class AriaAmtTranscriber(Transcriber):
                 log.warning("Aria-AMT CUDA 显存不足，自动切换 CPU 重试：%s", exc)
                 if progress_cb:
                     progress_cb(0.08, "显存不足，已自动切换 CPU 完成转写")
+                model = None
                 self._mm.unload("aria_amt")
                 empty_cache()
                 cpu_model = self._mm.load_aria_amt(device="cpu")
@@ -418,12 +438,20 @@ class AriaAmtTranscriber(Transcriber):
             else:
                 raise TranscriptionError(f"Aria-AMT 推理失败：{exc}") from exc
 
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消转写")
         if progress_cb:
             progress_cb(0.95, "整理钢琴 MIDI")
+        tmp_mid = out.with_name(f".{out.name}.{os.getpid()}.tmp.mid")
         try:
-            midi_file.save(str(out))
+            midi_file.save(str(tmp_mid))
+            os.replace(tmp_mid, out)
             project = _mido_to_project(midi_file, source=self.key, name=out.stem)
         except Exception as exc:
+            try:
+                tmp_mid.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise TranscriptionError(f"Aria-AMT 写出 MIDI 失败：{exc}") from exc
 
         log.info("Aria-AMT 完成：%s → %d 音符", src.name, project.note_count)

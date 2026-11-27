@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+import threading
 import wave
 from typing import Callable
 
@@ -36,8 +37,10 @@ RENDER_CACHE_VERSION = MIDI_RENDER_VERSION
 
 # Synth 缓存：SF3 首次加载耗时数秒（实测 MuseScore General 5.03 s），
 # 每次渲染都新建 Synth 会把这个开销乘到每次预览上，这里按 (路径, 采样率) 复用。
-_SYNTH_CACHE: dict[tuple[str, int], object] = {}
+_SYNTH_CACHE: dict[tuple[str, int, int], object] = {}
 _SYNTH_CACHE_MAX = 4
+_SYNTH_LOCK = threading.RLock()
+_SYNTH_USE_LOCKS: dict[int, threading.Lock] = {}
 
 
 def _unlink(path: pathlib.Path) -> None:
@@ -126,14 +129,41 @@ def _get_synth(
         int(sample_rate),
         int(max_voices),
     )
-    synth = _SYNTH_CACHE.get(key)
-    if synth is None:
-        synth = tinysoundfont.Synth(samplerate=int(sample_rate))
-        synth.sfload(str(soundfont_path), max_voices=int(max_voices))
-        _SYNTH_CACHE[key] = synth
-        while len(_SYNTH_CACHE) > _SYNTH_CACHE_MAX:
-            _SYNTH_CACHE.pop(next(iter(_SYNTH_CACHE)))
-    return synth
+    with _SYNTH_LOCK:
+        synth = _SYNTH_CACHE.get(key)
+        if synth is None:
+            synth = tinysoundfont.Synth(samplerate=int(sample_rate))
+            synth.sfload(str(soundfont_path), max_voices=int(max_voices))
+            _SYNTH_CACHE[key] = synth
+            _SYNTH_USE_LOCKS[id(synth)] = threading.Lock()
+            while len(_SYNTH_CACHE) > _SYNTH_CACHE_MAX:
+                evicted = _SYNTH_CACHE.pop(next(iter(_SYNTH_CACHE)))
+                _SYNTH_USE_LOCKS.pop(id(evicted), None)
+        use_lock = _SYNTH_USE_LOCKS.setdefault(id(synth), threading.Lock())
+    return synth, use_lock
+
+
+def _reset_synth_state(synth) -> None:
+    try:
+        synth.callback = None
+    except Exception:
+        pass
+    try:
+        synth.notes_off()
+        synth.sounds_off()
+    except Exception:
+        pass
+    for ch in range(16):
+        try:
+            if hasattr(synth, "control_change"):
+                synth.control_change(ch, 121, 0)
+                synth.control_change(ch, 64, 0)
+            if hasattr(synth, "pitchbend"):
+                synth.pitchbend(ch, 8192)
+            if hasattr(synth, "program_change"):
+                synth.program_change(ch, 0)
+        except Exception:
+            break
 
 
 def validate_soundfont(path: str | pathlib.Path) -> tuple[bool, str]:
@@ -226,6 +256,7 @@ class MidiRenderer:
         progress_cb: Callable[[float, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
         chunk_frames: int = 8192,
+        target_peak_override: float | None = None,
     ) -> pathlib.Path:
         """把 MIDI 渲染为 PCM16 立体声 WAV。
 
@@ -234,6 +265,12 @@ class MidiRenderer:
         再由软限幅把最终峰值压在 ``min(target_peak, limiter_ceiling)`` 以内。
         只影响试听 WAV，不修改 MIDI 音符力度或导出数据。
         """
+        if self.sample_rate <= 0:
+            raise RenderError(f"非法采样率：{self.sample_rate}")
+        chunk_frames = max(1, int(chunk_frames))
+        eff_target_peak = float(
+            self.target_peak if target_peak_override is None else target_peak_override
+        )
         self._check_soundfont()
         src = pathlib.Path(midi_path)
         if not src.exists():
@@ -241,13 +278,13 @@ class MidiRenderer:
         out = pathlib.Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        # 磁盘缓存：同一 MIDI + 同一输出路径已渲染过就直接复用（mtime 新于源文件）。
-        # 「后处理版 / 原始输出」来回切换、失败重试都不再触发第二次合成。
+        # 磁盘缓存：同一 MIDI + 同一输出路径已渲染过（且未更换更晚修改的音色）直接复用。
         try:
+            sf_mtime = self.soundfont_path.stat().st_mtime
             if (
                 out.is_file()
                 and out.stat().st_size > 44
-                and out.stat().st_mtime >= src.stat().st_mtime
+                and out.stat().st_mtime >= max(src.stat().st_mtime, sf_mtime)
             ):
                 self.last_render_stats = {
                     "cache_hit": 1.0,
@@ -271,60 +308,65 @@ class MidiRenderer:
             raise RenderError("渲染时长为 0")
 
         try:
-            synth = _get_synth(
+            synth, synth_lock = _get_synth(
                 self.soundfont_path, self.sample_rate, max_voices=self.max_polyphony
             )
-            seq = tinysoundfont.Sequencer(synth)
-            seq.midi_load(str(src))
         except Exception as exc:
             raise RenderError(f"TinySoundFont 初始化失败：{exc}") from exc
 
         # 第一遍：合成到 float32 临时文件，同时统计真实峰值与有效区段 RMS。
-        tmp = out.with_name(out.name + ".f32.tmp")
+        tag = f".{os.getpid()}.{threading.get_ident()}"
+        tmp = out.with_name(f"{out.name}{tag}.f32.tmp")
         peak = 0.0
         active_sq = 0.0
         active_count = 0
         written = 0
         last_reported = -1.0
         try:
-            with open(tmp, "wb") as fh:
-                while written < total_frames:
-                    if cancel_cb is not None and cancel_cb():
-                        raise TaskCancelled("用户取消渲染")
-                    n = min(chunk_frames, total_frames - written)
-                    buf = synth.generate(n)
-                    raw = np.frombuffer(buf, dtype=np.float32)
-                    if raw.size != n * 2:
-                        raw = np.resize(raw, n * 2)
-                    if raw.size:
-                        absraw = np.abs(raw)
-                        p = float(absraw.max())
-                        if p > peak:
-                            peak = p
-                        act = absraw > self.silence_floor
-                        if bool(act.any()):
-                            vals = absraw[act]
-                            active_sq += float(np.dot(vals, vals))
-                            active_count += int(vals.size)
-                    fh.write(raw.astype("<f4").tobytes())
-                    written += n
-                    frac = written / total_frames
-                    if progress_cb and frac - last_reported >= 0.01:
-                        last_reported = frac
-                        progress_cb(frac * 0.9, "渲染 MIDI 音频")
+            with synth_lock:
+                _reset_synth_state(synth)
+                try:
+                    seq = tinysoundfont.Sequencer(synth)
+                    seq.midi_load(str(src))
+                except Exception as exc:
+                    raise RenderError(f"TinySoundFont 加载 MIDI 失败：{exc}") from exc
+                try:
+                    with open(tmp, "wb") as fh:
+                        while written < total_frames:
+                            if cancel_cb is not None and cancel_cb():
+                                raise TaskCancelled("用户取消渲染")
+                            n = min(chunk_frames, total_frames - written)
+                            buf = synth.generate(n)
+                            raw = np.frombuffer(buf, dtype=np.float32)
+                            if raw.size != n * 2:
+                                raw = np.resize(raw, n * 2)
+                            if raw.size:
+                                absraw = np.abs(raw)
+                                p = float(absraw.max())
+                                if p > peak:
+                                    peak = p
+                                act = absraw > self.silence_floor
+                                if bool(act.any()):
+                                    vals = absraw[act]
+                                    active_sq += float(np.dot(vals, vals))
+                                    active_count += int(vals.size)
+                            fh.write(raw.astype("<f4").tobytes())
+                            written += n
+                            frac = written / total_frames
+                            if progress_cb and frac - last_reported >= 0.01:
+                                last_reported = frac
+                                progress_cb(frac * 0.9, "渲染 MIDI 音频")
+                finally:
+                    _reset_synth_state(synth)
         except TaskCancelled:
+            _unlink(tmp)
+            raise
+        except RenderError:
             _unlink(tmp)
             raise
         except Exception as exc:
             _unlink(tmp)
             raise RenderError(f"渲染失败：{exc}") from exc
-        finally:
-            # Synth 是复用的，渲染结束把残留音符清掉，避免串到下一次预览
-            try:
-                synth.notes_off()
-                synth.sounds_off()
-            except Exception:
-                pass
 
         # 第二遍：有效区段 RMS 响度归一化 + 软限幅，写出 PCM16。
         active_rms = (
@@ -332,6 +374,7 @@ class MidiRenderer:
         )
         scale = self.gain
         cap_linear = min(self.max_gain, 10.0 ** (self.max_gain_db / 20.0))
+        eff_cap = max(0.0, self.gain * cap_linear)
         target_amp = 10.0 ** (self.target_rms_dbfs / 20.0)
         calibration_passes = 0
         if self.normalize:
@@ -339,34 +382,44 @@ class MidiRenderer:
                 scale = self.gain * min(target_amp / active_rms, cap_linear)
             elif peak > 1e-6:
                 # 全静音但合成器有噪声等边角情况，退回旧峰值归一化行为
-                scale = self.gain * min(self.target_peak / peak, cap_linear)
-        ceiling = max(0.05, min(self.limiter_ceiling, self.target_peak))
+                scale = self.gain * min(eff_target_peak / peak, cap_linear)
+        ceiling = max(0.05, min(self.limiter_ceiling, eff_target_peak))
         knee = min(self.limiter_knee, 0.85 * ceiling)
 
         # 迭代校准：软限幅会压低实际 RMS，线性预测往往偏乐观；用同一份
         # float32 临时文件流式试算，把「限幅后有效区段 RMS」拉到目标附近。
         if self.normalize and active_rms > 1e-9:
-            for _ in range(4):
-                _p, measured_rms, measured_count = _measure_limited_pass(
-                    tmp, scale, knee, ceiling, self.silence_floor, chunk_frames
-                )
-                calibration_passes += 1
-                if measured_count == 0 or measured_rms <= 1e-12:
-                    break
-                ratio = target_amp / measured_rms
-                if abs(ratio - 1.0) <= 0.01:
-                    break
-                ratio = max(0.5, min(2.0, ratio))
-                next_scale = min(scale * ratio, cap_linear)
-                if abs(next_scale - scale) <= 1e-6:
-                    break
-                scale = next_scale
+            try:
+                for _ in range(4):
+                    if cancel_cb is not None and cancel_cb():
+                        raise TaskCancelled("用户取消渲染")
+                    _p, measured_rms, measured_count = _measure_limited_pass(
+                        tmp, scale, knee, ceiling, self.silence_floor, chunk_frames
+                    )
+                    calibration_passes += 1
+                    if measured_count == 0 or measured_rms <= 1e-12:
+                        break
+                    ratio = target_amp / measured_rms
+                    if abs(ratio - 1.0) <= 0.01:
+                        break
+                    ratio = max(0.5, min(2.0, ratio))
+                    next_scale = min(scale * ratio, eff_cap)
+                    if abs(next_scale - scale) <= 1e-6:
+                        break
+                    scale = next_scale
+            except TaskCancelled:
+                _unlink(tmp)
+                raise
+            except Exception as exc:
+                _unlink(tmp)
+                raise RenderError(f"响度校准失败：{exc}") from exc
 
         final_peak = 0.0
         final_sq = 0.0
         final_count = 0
         # 先写临时 WAV 再原子替换，避免渲染子进程被 kill() 中断后留下半截 WAV 被误判为缓存命中
-        out_tmp = out.with_name(f".{out.name}.{os.getpid()}.wav.tmp")
+        out_tmp = out.with_name(f".{out.name}{tag}.wav.tmp")
+        last_reported = -1.0
         try:
             with open(tmp, "rb") as fh, wave.open(str(out_tmp), "wb") as wf:
                 wf.setnchannels(2)
@@ -446,7 +499,9 @@ class MidiRenderer:
         import tempfile  # noqa: PLC0415
         from .midi_project import export_midi  # noqa: PLC0415
 
-        tmp = pathlib.Path(tempfile.mkstemp(suffix=".mid", prefix="midi_ai_")[1])
+        fd, raw_tmp = tempfile.mkstemp(suffix=".mid", prefix="midi_ai_")
+        os.close(fd)
+        tmp = pathlib.Path(raw_tmp)
         try:
             export_midi(project, tmp)
             return self.render(tmp, out_path, progress_cb=progress_cb, cancel_cb=cancel_cb)
@@ -475,32 +530,48 @@ class MidiRenderer:
         out_dir.mkdir(parents=True, exist_ok=True)
         paths: list[pathlib.Path] = []
         total = max(1, len(project.tracks))
-        original_peak = self.target_peak
-        if target_peak is not None:
-            self.target_peak = float(target_peak)
-        try:
-            for i, track in enumerate(project.tracks):
-                if cancel_cb is not None and cancel_cb():
-                    raise TaskCancelled("用户取消渲染")
-                sub = MidiProject(
-                    tracks=[track],
-                    tempo=project.tempo,
-                    ticks_per_beat=project.ticks_per_beat,
-                    name=project.name,
-                )
-                tmp_mid = out_dir / f"_track_{i:02d}.mid"
-                export_midi(sub, tmp_mid)
-                out = out_dir / f"track_{i:02d}.wav"
-
-                def _cb(frac: float, msg: str, _i: int = i) -> None:
-                    if progress_cb is not None:
-                        progress_cb((_i + frac) / total, msg)
-
+        for i, track in enumerate(project.tracks):
+            if cancel_cb is not None and cancel_cb():
+                raise TaskCancelled("用户取消渲染")
+            out = out_dir / f"track_{i:02d}.wav"
+            if not getattr(track, "notes", None):
+                # 空轨且 tail_seconds=0 时写极短静音 WAV，避免整批分轨失败
+                n_silent = max(1, int(max(0.05, self.tail_seconds) * max(1, self.sample_rate)))
+                out_tmp = out.with_name(f".{out.name}.{os.getpid()}.wav.tmp")
                 try:
-                    self.render(tmp_mid, out, progress_cb=_cb, cancel_cb=cancel_cb)
-                finally:
-                    _unlink(tmp_mid)
+                    with wave.open(str(out_tmp), "wb") as wf:
+                        wf.setnchannels(2)
+                        wf.setsampwidth(2)
+                        wf.setframerate(self.sample_rate)
+                        wf.writeframes(b"\x00" * (n_silent * 4))
+                    os.replace(out_tmp, out)
+                except Exception:
+                    _unlink(out_tmp)
+                    raise
+                if progress_cb is not None:
+                    progress_cb((i + 1) / total, "渲染完成")
                 paths.append(out)
-        finally:
-            self.target_peak = original_peak
+                continue
+
+            sub = MidiProject(
+                tracks=[track],
+                tempo=project.tempo,
+                ticks_per_beat=project.ticks_per_beat,
+                name=project.name,
+            )
+            tmp_mid = out_dir / f"._track_{i:02d}.{os.getpid()}.{threading.get_ident()}.mid"
+            export_midi(sub, tmp_mid)
+
+            def _cb(frac: float, msg: str, _i: int = i) -> None:
+                if progress_cb is not None:
+                    progress_cb((_i + frac) / total, msg)
+
+            try:
+                self.render(
+                    tmp_mid, out, progress_cb=_cb, cancel_cb=cancel_cb,
+                    target_peak_override=target_peak,
+                )
+            finally:
+                _unlink(tmp_mid)
+            paths.append(out)
         return paths

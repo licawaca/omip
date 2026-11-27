@@ -22,7 +22,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
-from ..config import default_separation_model
+from ..config import default_separation_model, load_app_settings, update_app_settings
 from ..core.audio import AudioInfo
 from ..core.midi_project import MidiProject
 from ..core.postprocess import PostprocessParams
@@ -192,6 +192,71 @@ class Settings:
     auto_detect_bpm: bool = True
     postprocess: PostprocessParams = field(default_factory=PostprocessParams)
 
+    @classmethod
+    def load_persisted(cls) -> "Settings":
+        """从本地 settings.json 读取已保存的设置（未配置字段保留默认）。"""
+        raw = load_app_settings()
+        s = cls()
+        if not raw:
+            return s
+        try:
+            if isinstance(raw.get("device"), str) and raw["device"] in ("auto", "cuda", "cpu"):
+                s.device = raw["device"]
+            if isinstance(raw.get("soundfont"), str):
+                s.soundfont = raw["soundfont"]
+            if isinstance(raw.get("output_dir"), str):
+                s.output_dir = raw["output_dir"]
+            for fkey, lo, hi in (
+                ("onset_threshold", 0.01, 0.99),
+                ("frame_threshold", 0.01, 0.99),
+                ("minimum_note_length", 10.0, 1000.0),
+                ("segment_size", 1.0, 120.0),
+                ("segment_hop", 0.5, 60.0),
+            ):
+                if isinstance(raw.get(fkey), (int, float)) and not isinstance(raw.get(fkey), bool):
+                    val = float(raw[fkey])
+                    if lo <= val <= hi:
+                        setattr(s, fkey, val)
+            for bkey in ("discard_second_half", "merge_incomplete", "use_postprocess", "auto_detect_bpm"):
+                if isinstance(raw.get(bkey), bool):
+                    setattr(s, bkey, raw[bkey])
+            pp = raw.get("postprocess")
+            if isinstance(pp, dict):
+                if isinstance(pp.get("min_note_duration"), (int, float)) and not isinstance(pp.get("min_note_duration"), bool):
+                    s.postprocess.min_note_duration = max(0.0, min(2.0, float(pp["min_note_duration"])))
+                if isinstance(pp.get("merge_gap"), (int, float)) and not isinstance(pp.get("merge_gap"), bool):
+                    s.postprocess.merge_gap = max(0.0, min(1.0, float(pp["merge_gap"])))
+                if isinstance(pp.get("target_velocity"), (int, float)) and not isinstance(pp.get("target_velocity"), bool):
+                    s.postprocess.target_velocity = max(1, min(127, int(pp["target_velocity"])))
+                if isinstance(pp.get("quantize"), bool):
+                    s.postprocess.quantize = pp["quantize"]
+        except Exception:  # noqa: BLE001
+            pass
+        return s
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "separation_model": self.separation_model,
+            "soundfont": self.soundfont,
+            "output_dir": self.output_dir,
+            "onset_threshold": float(self.onset_threshold),
+            "frame_threshold": float(self.frame_threshold),
+            "minimum_note_length": float(self.minimum_note_length),
+            "segment_size": float(self.segment_size),
+            "segment_hop": float(self.segment_hop),
+            "discard_second_half": bool(self.discard_second_half),
+            "merge_incomplete": bool(self.merge_incomplete),
+            "use_postprocess": bool(self.use_postprocess),
+            "auto_detect_bpm": bool(self.auto_detect_bpm),
+            "postprocess": {
+                "min_note_duration": float(self.postprocess.min_note_duration),
+                "merge_gap": float(self.postprocess.merge_gap),
+                "target_velocity": int(self.postprocess.target_velocity),
+                "quantize": bool(self.postprocess.quantize),
+            },
+        }
+
     def transcribe_params(self, **overrides: Any) -> TranscribeParams:
         base = TranscribeParams(
             onset_threshold=self.onset_threshold,
@@ -217,7 +282,7 @@ class AppState(QObject):
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self.files: list[ImportedFile] = []
-        self.settings = Settings()
+        self.settings = Settings.load_persisted()
         self.current_index = -1
         self.active_task_id: str | None = None
         # 清空前的钩子：让 GUI / 模型层先释放与旧文件绑定的缓存（波形、Pixmap、
@@ -237,8 +302,11 @@ class AppState(QObject):
 
     def remove_file(self, index: int) -> None:
         if 0 <= index < len(self.files):
-            self.files.pop(index)
-            if self.current_index >= len(self.files):
+            removed = self.files.pop(index)
+            self._remove_render_wavs(removed)
+            if index < self.current_index:
+                self.current_index -= 1
+            elif self.current_index >= len(self.files):
                 self.current_index = len(self.files) - 1
             self.files_changed.emit()
             self.current_changed.emit(self.current_index)
@@ -287,7 +355,7 @@ class AppState(QObject):
             self._remove_render_wavs(item)
         self.files.clear()
         self.current_index = -1
-        gc.collect()
+        gc.collect(0)
         self.files_changed.emit()
         self.current_changed.emit(self.current_index)
 
@@ -316,11 +384,19 @@ class AppState(QObject):
                 return item, i
         return None, -1
 
-    def update_settings(self, **kwargs: Any) -> None:
+    def update_settings(self, persist: bool = False, **kwargs: Any) -> None:
         for key, value in kwargs.items():
             if hasattr(self.settings, key):
                 setattr(self.settings, key, value)
+        if persist:
+            self.save_settings_to_disk()
         self.settings_changed.emit()
+
+    def save_settings_to_disk(self) -> None:
+        try:
+            update_app_settings(self.settings.to_persisted_dict())
+        except Exception:  # noqa: BLE001
+            log.debug("保存 settings.json 失败", exc_info=True)
 
     def describe(self) -> str:
         return f"{len(self.files)} 个文件 | 当前：{self.current().name if self.current() else '无'}"

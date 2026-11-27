@@ -29,12 +29,41 @@ from ...config import (
     USER_FONT_DIR,
     resolve_soundfont,
 )
-from ...core.gpu import current_device_label, resolve_device
+from ...core.gpu import current_device_label, is_cuda_probe_cached, resolve_device
 from ..state import AppState
 
 
 class _SoundFontCheckSignals(QObject):
     done = Signal(bool, str)
+
+
+class _DeviceHintSignals(QObject):
+    ready = Signal(str, str)
+
+
+class _DeviceHintWorker(QRunnable):
+    def __init__(self, req: str, signals: _DeviceHintSignals):
+        super().__init__()
+        self._req = req
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            device, note = resolve_device(self._req)
+            if device == "cuda":
+                text = current_device_label("cuda")
+            elif self._req == "auto":
+                text = current_device_label("auto")
+            else:
+                text = "当前设备：CPU"
+                if note:
+                    text += f"（{note}，已自动切换）"
+        except Exception:  # noqa: BLE001
+            text = ""
+        try:
+            self._signals.ready.emit(self._req, text)
+        except RuntimeError:
+            pass
 
 
 class _SoundFontCheckWorker(QRunnable):
@@ -52,14 +81,25 @@ class _SoundFontCheckWorker(QRunnable):
             ok, message = validate_soundfont(self._path)
         except Exception as exc:  # noqa: BLE001
             ok, message = False, f"{type(exc).__name__}: {exc}"
-        self.signals.done.emit(ok, message)
+        try:
+            self.signals.done.emit(ok, message)
+        except RuntimeError:
+            pass
 
 
 class SettingsPage(QWidget):
     def __init__(self, state: AppState, parent: QWidget | None = None):
         super().__init__(parent)
         self._state = state
+        self._dead = False
+        self._alive = [True]
+        self._saving = False
+        self._device_hint_inflight = False
         self._sf_workers: set[_SoundFontCheckWorker] = set()
+        self._device_hint_signals = _DeviceHintSignals(self)
+        self._device_hint_signals.ready.connect(self._on_device_hint_ready)
+        alive = self._alive
+        self.destroyed.connect(lambda *_args: alive.__setitem__(0, False))
 
         title = QLabel("设置")
         title.setObjectName("title")
@@ -237,6 +277,8 @@ class SettingsPage(QWidget):
     )
 
     def load_from_state(self) -> None:
+        if self._saving:
+            return
         s = self._state.settings
         # 加载时屏蔽信号，避免 setValue 触发 _save() 用控件默认值覆盖真实设置
         for name in self._LOAD_WIDGETS:
@@ -267,10 +309,33 @@ class SettingsPage(QWidget):
         self._save()
         self._refresh_device_hint()
 
+    def _on_destroyed(self, *_args) -> None:
+        self._dead = True
+        self._alive[0] = False
+
+    def _on_device_hint_ready(self, req: str, text: str) -> None:
+        self._device_hint_inflight = False
+        if self._dead or not self._alive[0]:
+            return
+        if req == str(self._device.currentData() or "auto"):
+            self._device_hint.setText(text)
+        else:
+            self._refresh_device_hint()
+
     def _refresh_device_hint(self) -> None:
-        """刷新设备提示行：auto/cuda 探针失败时显示「当前设备：CPU」。"""
+        """刷新设备提示行：冷启动不阻塞主线程，探针缓存命中后立即同步显示。"""
+        if self._dead or not self._alive[0]:
+            return
+        req = str(self._device.currentData() or "auto")
+        if not is_cuda_probe_cached() and req in ("auto", "cuda"):
+            if not self._device_hint.text():
+                self._device_hint.setText("当前设备：检测中…")
+            if self._device_hint_inflight:
+                return
+            self._device_hint_inflight = True
+            QThreadPool.globalInstance().start(_DeviceHintWorker(req, self._device_hint_signals))
+            return
         try:
-            req = str(self._device.currentData() or "auto")
             device, note = resolve_device(req)
             if device == "cuda":
                 text = current_device_label("cuda")
@@ -285,56 +350,71 @@ class SettingsPage(QWidget):
         self._device_hint.setText(text)
 
     def _save(self) -> None:
-        self._state.update_settings(
-            device=self._device.currentData(),
-            soundfont=self._soundfont.text().strip(),
-            output_dir=self._output.text().strip(),
-            onset_threshold=self._onset.value(),
-            frame_threshold=self._frame.value(),
-            minimum_note_length=self._min_len.value(),
-            segment_size=self._segment_size.value(),
-            segment_hop=self._segment_hop.value(),
-            discard_second_half=self._discard_half.isChecked(),
-            merge_incomplete=self._merge_incomplete.isChecked(),
-            use_postprocess=self._postprocess.isChecked(),
-            postprocess=self._state.settings.postprocess.__class__(
-                remove_short=self._state.settings.postprocess.remove_short,
-                min_note_duration=self._min_dur.value(),
-                merge_overlaps=self._state.settings.postprocess.merge_overlaps,
-                merge_gap=self._merge_gap.value(),
-                normalize_velocity=self._state.settings.postprocess.normalize_velocity,
-                target_velocity=self._target_vel.value(),
-                velocity_floor=self._state.settings.postprocess.velocity_floor,
-                quantize=self._quantize.isChecked(),
-                quantize_grid=self._state.settings.postprocess.quantize_grid,
-                min_pitch=self._state.settings.postprocess.min_pitch,
-                max_pitch=self._state.settings.postprocess.max_pitch,
-            ),
-        )
-        self._status.setText("已保存")
+        if self._saving:
+            return
+        self._saving = True
+        try:
+            self._state.update_settings(
+                persist=True,
+                device=self._device.currentData(),
+                soundfont=self._soundfont.text().strip(),
+                output_dir=self._output.text().strip(),
+                onset_threshold=self._onset.value(),
+                frame_threshold=self._frame.value(),
+                minimum_note_length=self._min_len.value(),
+                segment_size=self._segment_size.value(),
+                segment_hop=self._segment_hop.value(),
+                discard_second_half=self._discard_half.isChecked(),
+                merge_incomplete=self._merge_incomplete.isChecked(),
+                use_postprocess=self._postprocess.isChecked(),
+                postprocess=self._state.settings.postprocess.__class__(
+                    remove_short=self._state.settings.postprocess.remove_short,
+                    min_note_duration=self._min_dur.value(),
+                    merge_overlaps=self._state.settings.postprocess.merge_overlaps,
+                    merge_gap=self._merge_gap.value(),
+                    normalize_velocity=self._state.settings.postprocess.normalize_velocity,
+                    target_velocity=self._target_vel.value(),
+                    velocity_floor=self._state.settings.postprocess.velocity_floor,
+                    quantize=self._quantize.isChecked(),
+                    quantize_grid=self._state.settings.postprocess.quantize_grid,
+                    min_pitch=self._state.settings.postprocess.min_pitch,
+                    max_pitch=self._state.settings.postprocess.max_pitch,
+                ),
+            )
+            self._status.setText("已保存")
+        finally:
+            self._saving = False
 
     def _sf_target(self) -> pathlib.Path:
         """当前设置里实际会用的 SoundFont 路径。"""
         configured = self._soundfont.text().strip()
-        if configured and pathlib.Path(configured).is_file():
-            return pathlib.Path(configured)
+        try:
+            if configured and pathlib.Path(configured).is_file():
+                return pathlib.Path(configured)
+        except OSError:
+            pass
         resolved = resolve_soundfont(configured or None)
         return resolved or DEFAULT_SOUNDFONT
 
     def _refresh_sf_status(self) -> None:
         configured = self._soundfont.text().strip()
-        if not configured or configured == str(DEFAULT_SOUNDFONT):
-            if DEFAULT_SOUNDFONT.is_file():
-                self._sf_status.setText(f"使用默认音色：{DEFAULT_SOUNDFONT.name}")
+        try:
+            if not configured or configured == str(DEFAULT_SOUNDFONT):
+                if DEFAULT_SOUNDFONT.is_file():
+                    self._sf_status.setText(f"使用默认音色：{DEFAULT_SOUNDFONT.name}")
+                else:
+                    self._sf_status.setText("⚠ 默认音色缺失，请在「浏览…」里导入 SoundFont")
+            elif not pathlib.Path(configured).is_file():
+                fallback = resolve_soundfont(configured)
+                name = fallback.name if fallback else "（无可用音色）"
+                self._sf_status.setText(f"⚠ 配置的 SoundFont 缺失，将改用：{name}")
             else:
-                self._sf_status.setText("⚠ 默认音色缺失，请在「浏览…」里导入 SoundFont")
-        elif not pathlib.Path(configured).is_file():
-            fallback = resolve_soundfont(configured)
-            name = fallback.name if fallback else "（无可用音色）"
-            self._sf_status.setText(f"⚠ 配置的 SoundFont 缺失，将改用：{name}")
-        else:
-            size_mb = pathlib.Path(configured).stat().st_size / 1024 / 1024
-            self._sf_status.setText(f"已选择：{pathlib.Path(configured).name}（{size_mb:.1f} MB），可点「校验」实测加载")
+                size_mb = pathlib.Path(configured).stat().st_size / 1024 / 1024
+                self._sf_status.setText(
+                    f"已选择：{pathlib.Path(configured).name}（{size_mb:.1f} MB），可点「校验」实测加载"
+                )
+        except OSError:
+            self._sf_status.setText("⚠ SoundFont 路径无效或不可访问")
 
     def _browse_soundfont(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择 SoundFont", "", "SoundFont (*.sf2 *.sf3)")
@@ -351,24 +431,26 @@ class SettingsPage(QWidget):
             note = f"已导入到 {USER_FONT_DIR}"
         except Exception as exc:  # noqa: BLE001
             note = f"导入失败（改用原路径）：{type(exc).__name__}: {exc}"
-        self._soundfont.setText(str(chosen))
-        self._sf_status.setText(note)
+        self._soundfont.blockSignals(True)
+        try:
+            self._soundfont.setText(str(chosen))
+        finally:
+            self._soundfont.blockSignals(False)
         self._save()
+        self._sf_status.setText(note)
 
     def _check_soundfont(self) -> None:
         self._sf_status.setText("校验中…（SF3 首次加载需要几秒）")
         self._sf_check.setEnabled(False)
         worker = _SoundFontCheckWorker(str(self._sf_target()))
         self._sf_workers.add(worker)
-
-        def _done(ok: bool, message: str, w: _SoundFontCheckWorker = worker) -> None:
-            self._sf_workers.discard(w)
-            self._on_sf_checked(ok, message)
-
-        worker.signals.done.connect(_done)
+        worker.signals.setParent(self)
+        worker.signals.done.connect(self._on_sf_checked)
         QThreadPool.globalInstance().start(worker)
 
     def _on_sf_checked(self, ok: bool, message: str) -> None:
+        if self._dead or not self._alive[0]:
+            return
         self._sf_check.setEnabled(True)
         self._sf_status.setText(("✓ " if ok else "✗ ") + message)
 

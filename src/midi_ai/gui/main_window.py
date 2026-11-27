@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QPointF, QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import (
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    QSize,
+    QThreadPool,
+    QTimer,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -24,7 +34,7 @@ from .. import __version__, APP_EN_NAME, APP_NAME
 from ..config import RESOURCES_DIR
 from ..core.model_manager import ModelManager
 from ..core.tasks import TaskManager, TaskState
-from ..core.gpu import current_device_label
+from ..core.gpu import current_device_label, is_cuda_probe_cached
 from ..core.in_use import snapshot as _in_use_snapshot
 from ..logging_setup import get_logger
 from .exceptions import install_uncaught_guard
@@ -200,6 +210,29 @@ def apply_dark_title_bar(window: QMainWindow) -> None:
         log.debug("DWM 暗色标题栏设置失败（降级为系统默认）", exc_info=True)
 
 
+class _GpuProbeSignals(QObject):
+    ready = Signal(str, str)  # (device_req, label)
+
+
+class _GpuProbeWorker(QRunnable):
+    """后台探测设备与 CUDA 算子可用性，避免启动与刷新阻塞主界面。"""
+
+    def __init__(self, device_req: str, signals: _GpuProbeSignals) -> None:
+        super().__init__()
+        self._device_req = device_req
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            label = current_device_label(self._device_req)
+        except Exception:  # noqa: BLE001
+            label = ""
+        try:
+            self._signals.ready.emit(self._device_req, label)
+        except RuntimeError:
+            pass
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -217,9 +250,9 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(STYLESHEET)
 
         self._player = AudioPlayer(self)
-        # 当前播放的歌曲索引：必须先初始化，否则首次 stop/stateChanged 回调
-        # 走到 getattr 兜底分支，卡片播放态会残留。
+        # 当前播放的歌曲标识与索引：优先按 song_id 追踪，防止删歌/增歌后错位
         self._playing_index: int = -1
+        self._playing_song_id: str = ""
         self._workspace = WorkspacePage(state, task_manager, self._player, self)
         self._tasks_page = TasksPage(task_manager, state, self)
         self._models_page = ModelsPage(model_manager, task_manager, self, state=state)
@@ -278,8 +311,7 @@ class MainWindow(QMainWindow):
         self._workspace.sourceMuteRequested.connect(self._on_source_mute_requested)
         self._workspace.sourceSoloRequested.connect(self._on_source_solo_requested)
         # 切歌 / 停止 / 重新导入：释放不再使用的媒体源与解码器
-        self._workspace.mediaReleaseRequested.connect(
-            lambda: self._player.clear())
+        self._workspace.mediaReleaseRequested.connect(self._on_media_released)
         # 工作台缺失模型点「确定」下载 → 自动切到「模型」页并启动该模型下载
         self._workspace.modelDownloadRequested.connect(self._on_model_download_requested)
         self._player.sourcesChanged.connect(self._workspace.set_playing_sources)
@@ -292,15 +324,33 @@ class MainWindow(QMainWindow):
         self._state.files_changed.connect(self._on_files_changed)
         self._state.settings_changed.connect(self._on_settings_changed)
 
+        self._closed = False
+        self._alive = [True]
+        self._gpu_probe_inflight = False
+        self._gpu_label_ready = False
+        self._last_gpu_device_req = ""
+        self._gpu_probe_signals = _GpuProbeSignals(self)
+        self._gpu_probe_signals.ready.connect(self._on_gpu_label_ready)
+
         self._gpu_timer = QTimer(self)
-        self._gpu_timer.setInterval(2000)
+        self._gpu_timer.setInterval(4000)
         self._gpu_timer.timeout.connect(self._refresh_gpu)
         self._gpu_timer.start()
+        alive = self._alive
+        timer_ref = self._gpu_timer
+
+        def _mark_dead(*_args) -> None:
+            alive[0] = False
+            try:
+                timer_ref.stop()
+            except RuntimeError:
+                pass
+
+        self.destroyed.connect(_mark_dead)
 
         self._tasks_page.set_protected_paths_provider(self._protected_cache_paths)
         # 漏网异常统一兜底：任何槽 / 线程未捕获异常只记日志，不终止进程。
         install_uncaught_guard()
-
 
         self._switch(0)
         self._refresh_gpu(force=True)
@@ -389,19 +439,43 @@ class MainWindow(QMainWindow):
             return False
 
     # ------------------------------------------------------------------
+    def _resolve_playing_index(self) -> int:
+        if self._playing_song_id:
+            _it, idx = self._state.find_by_song_id(self._playing_song_id)
+            self._playing_index = idx
+            return idx
+        idx = getattr(self, "_playing_index", -1)
+        return idx if 0 <= idx < len(self._state.files) else -1
+
+    def _on_media_released(self) -> None:
+        self._playing_index = -1
+        self._playing_song_id = ""
+        self._player.clear()
+
     def _on_play_requested(self, sources: list, index: int) -> None:
         self._player.set_sources(sources)
         self._player.play()
-        self._playing_index = index
-        self._workspace.set_card_play_state(index, True)
+        self._playing_index = index if self._player.is_playing else -1
+        self._playing_song_id = (
+            self._state.files[index].song_id
+            if (self._player.is_playing and 0 <= index < len(self._state.files))
+            else ""
+        )
+        self._workspace.set_card_play_state(index, self._player.is_playing)
         self._switch(0)
-        label = sources[0].label if sources else ""
-        self._set_status(f"播放中：{label}")
+        if self._player.is_playing:
+            label = sources[0].label if sources else ""
+            self._set_status(f"播放中：{label}")
 
     def _on_update_audio_requested(self, sources: list, index: int) -> None:
         """播放中增删音轨：保留位置与播放状态，不重启。"""
         self._player.update_sources(sources)
-        self._playing_index = index
+        self._playing_index = index if self._player.is_playing else -1
+        self._playing_song_id = (
+            self._state.files[index].song_id
+            if (self._player.is_playing and 0 <= index < len(self._state.files))
+            else ""
+        )
         self._workspace.set_card_play_state(index, self._player.is_playing)
 
     def _on_source_volume_requested(self, path: str, value: float) -> None:
@@ -416,7 +490,7 @@ class MainWindow(QMainWindow):
     def _on_stop_requested(self) -> None:
         self._player.stop()
         # 停止后清除卡片播放态，避免「● 播放中」残留在已停止的歌曲上
-        index = self._playing_index
+        index = self._resolve_playing_index()
         if 0 <= index < len(self._state.files):
             self._workspace.set_card_play_state(index, False)
 
@@ -430,19 +504,28 @@ class MainWindow(QMainWindow):
     def _on_play_from_requested(self, sources: list, index: int, seconds: float) -> None:
         """从波形上点击的位置开始播放该音轨/原曲。"""
         self._player.set_sources(sources)
-        self._playing_index = index
-        self._workspace.set_card_play_state(index, True)
-        self._switch(0)
         self._player.seek(seconds)
         self._player.play()
-        label = sources[0].label if sources else ""
-        self._set_status(f"播放中：{label} @ {seconds:.1f}s")
+        self._playing_index = index if self._player.is_playing else -1
+        self._playing_song_id = (
+            self._state.files[index].song_id
+            if (self._player.is_playing and 0 <= index < len(self._state.files))
+            else ""
+        )
+        self._workspace.set_card_play_state(index, self._player.is_playing)
+        self._switch(0)
+        if self._player.is_playing:
+            label = sources[0].label if sources else ""
+            self._set_status(f"播放中：{label} @ {seconds:.1f}s")
 
     def _on_player_state(self, state: str) -> None:
         playing = state == "playing"
-        index = getattr(self, "_playing_index", -1)
+        index = self._resolve_playing_index()
         if 0 <= index < len(self._state.files):
             self._workspace.set_card_play_state(index, playing)
+        if state == "stopped" and not self._player.has_media:
+            self._playing_index = -1
+            self._playing_song_id = ""
 
     def _on_player_error(self, message: str) -> None:
         self._set_status(f"播放错误：{message}", kind="danger")
@@ -471,58 +554,92 @@ class MainWindow(QMainWindow):
             self._set_status(f"已取消：{task.label}", kind="warning")
 
     def _on_files_changed(self) -> None:
+        if not self._state.files:
+            self._playing_index = -1
+            self._playing_song_id = ""
+        else:
+            self._resolve_playing_index()
         self._set_status(self._state.describe())
 
     def _protected_cache_paths(self) -> list[str]:
         """正在使用 / 用户原始文件的路径，缓存清理时必须跳过。
 
-        包含：当前播放源、各文件的原始音频与全部分离音轨、选中结果的试听音频，
-        以及 ``core.in_use`` 登记表中所有正在使用的路径（转写任务的独占工作目录）。
+        包含：当前播放源、各文件的原始音频与全部分离音轨、所有保留结果（含 raw/final）的
+        MIDI 与试听音频，以及 ``core.in_use`` 登记表中所有正在使用的路径。
         """
         paths = [source.path for source in self._player.sources]
         for item in self._state.files:
             paths.append(str(item.path))
             for stem in item.stems:
                 paths.append(str(stem.path))
-            if item.selected_result_id:
-                for result in item.results:
-                    if result.result_id == item.selected_result_id:
-                        paths.append(str(result.render_path))
-                        for track_path in result.track_render_paths:
-                            paths.append(str(track_path))
+            for result in item.results:
+                if result.midi_path:
+                    paths.append(str(result.midi_path))
+                if result.render_path:
+                    paths.append(str(result.render_path))
+                for track_path in result.track_render_paths:
+                    paths.append(str(track_path))
         paths.extend(_in_use_snapshot())
         return paths
 
     def _on_settings_changed(self) -> None:
         self._settings_page.load_from_state()
-        self._refresh_gpu()
+        self._gpu_label_ready = False
+        self._refresh_gpu(force=True)
 
     def _set_status(self, text: str, kind: str = "muted") -> None:
-        self._status_label.set_full_text(text)
-        self._status_label.setObjectName("" if kind == "muted" else kind)
-        self._status_label.setStyleSheet("")
+        if self._status_label.full_text() != text:
+            self._status_label.set_full_text(text)
+        obj_name = "" if kind == "muted" else kind
+        if self._status_label.objectName() != obj_name:
+            self._status_label.setObjectName(obj_name)
+            self._status_label.style().unpolish(self._status_label)
+            self._status_label.style().polish(self._status_label)
 
     def refresh_gpu(self, text: str) -> None:
         """写入显卡状态并按文本实测最小宽，保证完整显示、不出现省略号。"""
+        if self._gpu_label.full_text() == text:
+            return
         self._gpu_label.set_full_text(text)
         # 右侧留 8px 余量：状态栏永久控件与右边缘之间的间距
         need = self._gpu_label.fontMetrics().horizontalAdvance(text) + 8
         self._gpu_label.setMinimumWidth(need)
         self._gpu_label.setToolTip(text)
 
-    def _refresh_gpu(self, force: bool = False) -> None:
-        """状态栏显卡文案：auto 走真实探针，失败明确显示「当前设备：CPU」。
-
-        没有 GPU 活动时直接跳过——否则每 2s 唤醒主线程去 import/查询 torch，
-        属于纯空转；启动时强制刷一次，保证状态栏不空白。
-        """
-        if not force and not self._gpu_refresh_needed():
+    def _on_gpu_label_ready(self, req: str, label: str) -> None:
+        self._gpu_probe_inflight = False
+        if self._closed or not self._alive[0]:
             return
-        try:
-            self.refresh_gpu(
-                current_device_label(self._state.settings.device))
-        except Exception:
-            pass
+        if req != (self._state.settings.device or "auto"):
+            self._refresh_gpu(force=True)
+            return
+        self._last_gpu_device_req = req
+        self._gpu_label_ready = True
+        self.refresh_gpu(label or "当前设备：CPU")
+
+    def _refresh_gpu(self, force: bool = False) -> None:
+        """状态栏显卡文案：冷探针走后台线程，探明设备后不再周期性空转。"""
+        req = self._state.settings.device or "auto"
+        if not force:
+            if self._gpu_label_ready and self._last_gpu_device_req == req:
+                return
+            if not self._gpu_refresh_needed():
+                return
+        # 若探针结果已在进程内缓存，直接同步更新，零阻塞
+        if is_cuda_probe_cached() or req not in ("auto", "cuda"):
+            try:
+                self._last_gpu_device_req = req
+                self._gpu_label_ready = True
+                self.refresh_gpu(current_device_label(req))
+            except Exception:
+                pass
+            return
+        if not self._gpu_label.full_text():
+            self.refresh_gpu("当前设备：检测中…")
+        if self._gpu_probe_inflight:
+            return
+        self._gpu_probe_inflight = True
+        QThreadPool.globalInstance().start(_GpuProbeWorker(req, self._gpu_probe_signals))
 
     def showEvent(self, event) -> None:  # noqa: N802
         """样式生效后重算侧栏按钮最小宽度（构造期字体与最终字体不同）。"""
@@ -551,7 +668,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
+        self._alive[0] = False
+        self._gpu_timer.stop()
         self._player.shutdown()
+        try:
+            self._models_page.shutdown()
+        except Exception:  # noqa: BLE001
+            log.debug("模型页停止下载失败", exc_info=True)
         # 先杀渲染子进程：避免关闭后子进程还在读合成中的 MIDI / 写 WAV。
         try:
             self._workspace.stop_render_jobs()
@@ -560,3 +684,11 @@ class MainWindow(QMainWindow):
         self._tm.shutdown()
         log.info("主窗口关闭，任务队列已停止")
         super().closeEvent(event)
+
+    def _on_destroyed(self, *_args) -> None:
+        self._closed = True
+        self._alive[0] = False
+        try:
+            self._gpu_timer.stop()
+        except RuntimeError:
+            pass

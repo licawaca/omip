@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import stat
 import sys
+import threading
 import zipfile
 from typing import Any
 
@@ -90,25 +92,73 @@ USER_FONT_DIR = USER_DATA_DIR / "fonts"
 # 写盘走临时文件 + os.replace，避免写一半被中断留下坏 JSON。
 
 SETTINGS_PATH = USER_DATA_DIR / "settings.json"
+_CACHE_LOCK = threading.Lock()
+_SETTINGS_WRITE_LOCK = threading.RLock()
+_SETTINGS_GEN: int = 0
+_SETTINGS_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
+_WEIGHT_COMPLETE_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
+_WEIGHT_CACHE_MIN_BYTES = 65536
 
 
 def load_app_settings() -> dict[str, Any]:
-    """读取本地设置；缺失 / 损坏时返回空字典。"""
+    """读取本地设置；缺失 / 损坏时返回空字典（按 mtime_ns + size 线程安全缓存）。"""
+    global _SETTINGS_CACHE
     try:
-        with SETTINGS_PATH.open("r", encoding="utf-8") as fh:
+        target_path = SETTINGS_PATH
+        st = target_path.stat()
+        key = (str(target_path), st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            gen = _SETTINGS_GEN
+            cached = _SETTINGS_CACHE
+            if cached is not None and cached[:3] == key:
+                return dict(cached[3])
+        with target_path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
+        with _CACHE_LOCK:
+            _SETTINGS_CACHE = None
         return {}
-    return data if isinstance(data, dict) else {}
+    if isinstance(data, dict):
+        with _CACHE_LOCK:
+            if _SETTINGS_GEN == gen:
+                _SETTINGS_CACHE = (key[0], key[1], key[2], dict(data))
+        return data
+    with _CACHE_LOCK:
+        if _SETTINGS_GEN == gen:
+            _SETTINGS_CACHE = None
+    return {}
 
 
 def save_app_settings(data: dict[str, Any]) -> None:
-    """原子写回本地设置。"""
-    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
-    tmp.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, SETTINGS_PATH)
+    """原子写回本地设置（线程安全）。"""
+    global _SETTINGS_CACHE, _SETTINGS_GEN
+    with _SETTINGS_WRITE_LOCK:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_PATH.with_name(
+            f".{SETTINGS_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(tmp, SETTINGS_PATH)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        with _CACHE_LOCK:
+            _SETTINGS_GEN += 1
+            _SETTINGS_CACHE = None
+
+
+def update_app_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    """线程安全地以「读-改-写」方式合并持久化设置。"""
+    with _SETTINGS_WRITE_LOCK:
+        data = load_app_settings()
+        data.update(updates)
+        save_app_settings(data)
+        return data
 
 
 def model_root_dir() -> pathlib.Path:
@@ -128,9 +178,8 @@ def set_model_root_dir(path: os.PathLike | str) -> pathlib.Path:
     """设置并持久化模型存放根目录。"""
     target = pathlib.Path(path).expanduser()
     target.mkdir(parents=True, exist_ok=True)
-    data = load_app_settings()
-    data["model_dir"] = str(target)
-    save_app_settings(data)
+    update_app_settings({"model_dir": str(target)})
+    os.environ["TORCH_HOME"] = str(target)
     return target
 
 
@@ -145,9 +194,7 @@ def set_default_separation_model(key: str) -> str:
     """持久化用户选择的默认分离模型。"""
     valid = {k for k, *_ in SEPARATION_MODELS}
     chosen = key if key in valid else "demucs_6s"
-    data = load_app_settings()
-    data["separation_model"] = chosen
-    save_app_settings(data)
+    update_app_settings({"separation_model": chosen})
     return chosen
 
 # 输出 / 缓存 / 日志 / 模型缓存的根目录：
@@ -332,13 +379,22 @@ def safetensors_required_size(path: os.PathLike | str) -> int | None:
         if not isinstance(header, dict):
             return None
         max_end = 0
+        tensor_count = 0
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
             offsets = meta.get("data_offsets") if isinstance(meta, dict) else None
             if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
                 return None
-            max_end = max(max_end, int(offsets[1]))
+            if isinstance(offsets[0], bool) or isinstance(offsets[1], bool):
+                return None
+            start_off, end_off = int(offsets[0]), int(offsets[1])
+            if start_off < 0 or end_off < start_off:
+                return None
+            tensor_count += 1
+            max_end = max(max_end, end_off)
+        if tensor_count == 0 or max_end <= 0:
+            return None
         return 8 + header_len + max_end
     except (OSError, ValueError, TypeError, UnicodeDecodeError):
         return None
@@ -367,17 +423,19 @@ _TORCH_ZIP_EXTS = frozenset({".pt", ".pth", ".th", ".ckpt"})
 
 
 def torch_zip_integrity(path: os.PathLike | str) -> tuple[bool, str]:
-    """若 PyTorch 权重以 ZIP 魔数 ``PK\\x03\\x04`` 开头，校验其 ZIP 尾部目录是否完整。
-
-    只读开头 4 字节与尾部目录，耗时不足 1 ms；非 ZIP 占位文件（如单元测试）直接放行。
+    """若 PyTorch 权重以 ZIP 魔数 ``PK\\x03\\x04`` 开头，校验其 ZIP 尾部目录是否完整；
+    若以 HTML / Git LFS 指针文本开头，直接判定为错误下载。
     """
     p = pathlib.Path(path)
     try:
         with p.open("rb") as fh:
-            head = fh.read(4)
+            head = fh.read(64)
     except OSError as exc:
         return False, f"无法读取：{exc}"
-    if head == b"PK\x03\x04" and not zipfile.is_zipfile(p):
+    stripped = head.lstrip().lower()
+    if stripped.startswith((b"<!doctype", b"<html", b"version https://git-lfs.github.com/")):
+        return False, "权重文件实际为网页或 Git LFS 指针文本，请重新下载"
+    if head[:4] == b"PK\x03\x04" and not zipfile.is_zipfile(p):
         return False, "权重压缩包不完整（ZIP 尾部缺失）"
     return True, ""
 
@@ -386,18 +444,36 @@ def weight_file_complete(path: os.PathLike | str) -> tuple[bool, str]:
     """单个权重文件是否可用：存在、非空；``.safetensors`` / PyTorch ZIP 额外做结构完整性校验。"""
     p = pathlib.Path(path)
     try:
-        if not p.is_file():
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode):
             return False, "文件不存在"
-        if p.stat().st_size <= 0:
+        if st.st_size <= 0:
             return False, "文件为空"
     except OSError as exc:
         return False, f"无法读取：{exc}"
+
+    cache_key: tuple[str, int, int] | None = None
+    if st.st_size >= _WEIGHT_CACHE_MIN_BYTES:
+        cache_key = (str(p), st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            cached = _WEIGHT_COMPLETE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     suffix = p.suffix.lower()
     if suffix == ".safetensors":
-        return safetensors_integrity(p)
-    if suffix in _TORCH_ZIP_EXTS:
-        return torch_zip_integrity(p)
-    return True, ""
+        res = safetensors_integrity(p)
+    elif suffix in _TORCH_ZIP_EXTS:
+        res = torch_zip_integrity(p)
+    else:
+        res = (True, "")
+
+    if cache_key is not None:
+        with _CACHE_LOCK:
+            if len(_WEIGHT_COMPLETE_CACHE) >= 128:
+                _WEIGHT_COMPLETE_CACHE.clear()
+            _WEIGHT_COMPLETE_CACHE[cache_key] = res
+    return res
 
 
 def model_total_size(key: str) -> tuple[bool, int]:
@@ -534,7 +610,7 @@ def ffmpeg_env(extra_path: os.PathLike | str | None = None) -> dict[str, str]:
     env["PATH"] = os.pathsep.join(p for p in parts if p)
     # demucs 权重已本地缓存，禁止联网检查（本机 HF 不可达）
     env.setdefault("HF_HUB_OFFLINE", "1")
-    env.setdefault("TORCH_HOME", str(model_root_dir()))
+    env["TORCH_HOME"] = str(model_root_dir())
     return env
 
 
@@ -567,8 +643,10 @@ def default_device() -> str:
 
 def format_time(seconds: float) -> str:
     """秒 → mm:ss.t"""
-    if seconds is None or seconds < 0:
+    import math  # noqa: PLC0415
+
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "--:--"
-    m = int(seconds // 60)
-    s = seconds - m * 60
-    return f"{m:02d}:{s:04.1f}"
+    tenths = int(round(float(seconds) * 10.0))
+    m, rem = divmod(tenths, 600)
+    return f"{m:02d}:{rem / 10.0:04.1f}"

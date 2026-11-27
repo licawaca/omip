@@ -17,7 +17,7 @@ import pathlib
 import threading
 
 _lock = threading.Lock()
-_paths: set[str] = set()
+_paths: dict[str, int] = {}
 
 
 def _key(path: str | pathlib.Path) -> str:
@@ -29,27 +29,37 @@ def _key(path: str | pathlib.Path) -> str:
 
 
 def register(path: str | pathlib.Path) -> str:
-    """登记一个正在使用的路径，返回可用于 ``unregister`` 的键。"""
+    """登记一个正在使用的路径（引用计数），返回可用于 ``unregister`` 的键。"""
     key = _key(path)
     with _lock:
-        _paths.add(key)
+        _paths[key] = _paths.get(key, 0) + 1
     return key
 
 
 def unregister(key: str) -> None:
-    """撤销登记（传入 ``register`` 返回的键）。"""
+    """撤销一次登记（传入 ``register`` 返回的键；引用计数归零时移除）。"""
     with _lock:
-        _paths.discard(key)
+        cnt = _paths.get(key, 0)
+        if cnt <= 1:
+            _paths.pop(key, None)
+        else:
+            _paths[key] = cnt - 1
 
 
 def unregister_path(path: str | pathlib.Path) -> None:
-    with _lock:
-        _paths.discard(_key(path))
+    unregister(_key(path))
 
 
 def is_registered(path: str | pathlib.Path) -> bool:
+    target = _key(path)
     with _lock:
-        return _key(path) in _paths
+        if target in _paths:
+            return True
+        return any(
+            target.startswith(reg.rstrip(os.sep) + os.sep)
+            for reg in _paths
+            if reg
+        )
 
 
 def snapshot() -> list[str]:

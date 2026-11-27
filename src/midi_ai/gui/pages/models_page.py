@@ -20,7 +20,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QUrl, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QUrl, Qt, QTimer, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -50,6 +50,7 @@ from ...config import (
 from ...core.gpu import (
     VRAM_TIER_BADGES,
     hardware_tier_summary,
+    is_cuda_probe_cached,
     model_fits_tier,
     recommend_vram_tier,
     recommended_bundle,
@@ -70,6 +71,36 @@ if TYPE_CHECKING:
     from ..state import AppState
 
 log = get_logger("models_page")
+_ORIG_HW_SUMMARY = hardware_tier_summary
+
+
+class _HwPollSignals(QObject):
+    ready = Signal(object, str, bool)  # (info, summary, force)
+
+
+class _HwPollWorker(QRunnable):
+    """后台轮询显卡显存与推荐档位，避免停在模型页时每 5s 同步查 CUDA 锁。"""
+
+    def __init__(self, signals: _HwPollSignals, force: bool) -> None:
+        super().__init__()
+        self._signals = signals
+        self._force = force
+
+    def run(self) -> None:
+        try:
+            info = recommend_vram_tier("auto")
+            summary = (
+                hardware_tier_summary("auto", info=info)
+                if hardware_tier_summary is _ORIG_HW_SUMMARY
+                else hardware_tier_summary("auto")
+            )
+        except Exception:  # noqa: BLE001
+            info = None
+            summary = ""
+        try:
+            self._signals.ready.emit(info, summary, self._force)
+        except RuntimeError:
+            pass
 
 # 卡片里的模型信息（key -> 展示名 / 用途 / 标称体积 / 资源占用说明）
 MODEL_INFO: dict[str, tuple[str, str, str, str]] = {
@@ -581,9 +612,21 @@ class ModelsPage(QWidget):
         self._tm.signals.task_finished.connect(self._on_task_finished)
         self._tm.signals.task_rejected.connect(self._on_task_rejected)
 
+        self._dead = False
+        self._alive = [True]
+        self._tier_initialized = False
+        self._hw_poll_inflight = False
+        self._hw_signals = _HwPollSignals(self)
+        self._hw_signals.ready.connect(self._on_hw_polled)
+
         self._load_sep_model()
         self._refresh_dir_label()
-        self._refresh_device_hint()
+        if is_cuda_probe_cached() or hardware_tier_summary is not _ORIG_HW_SUMMARY:
+            self._refresh_device_hint()
+        else:
+            self._current_tier = "cpu"
+            self._device_hint.setText("当前设备：检测中…")
+            self._poll_device_hint_async(force=True)
         self.refresh()
 
         # 兜底轮询：外部删掉 / 补齐权重文件后自动同步状态。
@@ -592,7 +635,30 @@ class ModelsPage(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
-        self.destroyed.connect(self._on_destroyed)
+        alive = self._alive
+        stop_events_ref = self._stop_events
+        timer_ref = self._timer
+        owns_tm = self._owns_tm
+        tm_ref = self._tm
+
+        def _on_page_destroyed(*_args) -> None:
+            alive[0] = False
+            for ev in list(stop_events_ref.values()):
+                try:
+                    ev.set()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                timer_ref.stop()
+            except RuntimeError:
+                pass
+            if owns_tm:
+                try:
+                    tm_ref.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self.destroyed.connect(_on_page_destroyed)
 
     # ------------------------------------------------------------------
     # 默认分离模型选择（持久化到 settings.json）
@@ -753,8 +819,8 @@ class ModelsPage(QWidget):
         started = 0
         for key in missing:
             if key not in self._tasks and not self._rows[key].downloading:
-                self._start_download(key)
-                started += 1
+                if self._start_download(key):
+                    started += 1
 
         # 若当前选中的分离模型既未下载也不在推荐套装内，自动同步为推荐套装对应的分离模型，
         # 避免小白点完一键下载回到工作台还要再切分离模型。
@@ -793,27 +859,58 @@ class ModelsPage(QWidget):
     def _refresh_dir_label(self) -> None:
         self._dir_path.setText(str(model_root_dir()))
 
+    def _apply_device_hint(
+        self, info: dict | None, summary: str, *, force: bool
+    ) -> None:
+        if info is None:
+            if self._device_hint.text():
+                self._device_hint.setText("")
+            return
+        if self._device_hint.text() != summary:
+            self._device_hint.setText(summary)
+        new_tier = info["tier"]
+        tier_changed = new_tier != getattr(self, "_current_tier", None)
+        first_init = not self._tier_initialized
+        self._current_tier = new_tier
+        self._tier_initialized = True
+        if force or tier_changed or first_init:
+            for row in self._rows.values():
+                row.set_tier_status(self._current_tier)
+            self._refresh_bundle_card()
+
+    @safe
+    def _on_hw_polled(self, info, summary: str, force: bool) -> None:
+        self._hw_poll_inflight = False
+        if self._dead or not self._alive[0]:
+            return
+        self._apply_device_hint(info, summary, force=force)
+
+    def _poll_device_hint_async(self, *, force: bool = False) -> None:
+        if self._dead or not self._alive[0] or self._hw_poll_inflight:
+            return
+        self._hw_poll_inflight = True
+        QThreadPool.globalInstance().start(_HwPollWorker(self._hw_signals, force))
+
     @safe
     def _refresh_device_hint(self, *, force: bool = True) -> None:
         """当前设备与显存推荐档位一行 + 档位变化时刷新推荐套装与各模型卡片徽章。"""
         try:
             info = recommend_vram_tier("auto")
-            summary = hardware_tier_summary("auto")
-            if self._device_hint.text() != summary:
-                self._device_hint.setText(summary)
-            new_tier = info["tier"]
-            tier_changed = new_tier != getattr(self, "_current_tier", None)
-            self._current_tier = new_tier
-            if force or tier_changed:
-                for row in self._rows.values():
-                    row.set_tier_status(self._current_tier)
-                self._refresh_bundle_card()
+            summary = (
+                hardware_tier_summary("auto", info=info)
+                if hardware_tier_summary is _ORIG_HW_SUMMARY
+                else hardware_tier_summary("auto")
+            )
+            self._apply_device_hint(info, summary, force=force)
         except Exception:  # noqa: BLE001
             self._device_hint.setText("")
 
     @safe
     def _choose_model_dir(self) -> None:
         """切换自定义模型目录：持久化 + 立即重新扫描刷新卡片。"""
+        if self._tasks:
+            self._hint.set_full_text("请先等待或取消正在进行的模型下载，再切换模型存放目录")
+            return
         path = QFileDialog.getExistingDirectory(
             self, "选择模型存放文件夹", str(model_root_dir()))
         if not path:
@@ -856,15 +953,15 @@ class ModelsPage(QWidget):
             return
         self._start_download(key)
 
-    def _start_download(self, key: str) -> None:
+    def _start_download(self, key: str) -> bool:
         row = self._rows.get(key)
         if row is None:
-            return
+            return False
         key_str = _task_key(key)
         try:
             if self._tm.find_active(key_str) is not None:
                 row.set_message("该模型已有下载任务在进行中")
-                return
+                return False
         except Exception:  # noqa: BLE001
             log.debug("find_active 失败", exc_info=True)
 
@@ -884,20 +981,50 @@ class ModelsPage(QWidget):
             self._stop_events.pop(key, None)
             row.end_download()
             row.set_message("该模型已有下载任务在进行中")
-            return
+            return False
         except Exception as exc:  # noqa: BLE001 - 提交失败也要走 UI 提示
             self._stop_events.pop(key, None)
             row.end_download()
             row.set_message(f"提交下载任务失败：{type(exc).__name__}: {exc}")
             log.error("提交模型下载任务失败", exc_info=True)
-            return
+            return False
         self._tasks[key] = task.id
+        if not task.is_active:
+            self._on_task_finished(task.id)
+            return True
         self._refresh_bundle_card()
         self._refresh_sep_status()
         log.info("模型下载任务已提交：%s (%s)", key, task.id)
+        return True
 
     def _run_download(self, ctx, key: str, event: threading.Event):  # noqa: ANN001
         """后台执行体：只允许抛出异常给 ``TaskManager`` 统一收尾。"""
+
+        class _CombinedStopEvent:
+            """同步响应模型页取消按钮与任务页取消标志。"""
+
+            def is_set(self) -> bool:
+                return event.is_set() or ctx.is_cancelled()
+
+            def set(self) -> None:
+                event.set()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                if self.is_set():
+                    return True
+                if timeout is None:
+                    while not self.is_set():
+                        event.wait(0.1)
+                    return True
+                end = time.monotonic() + float(timeout)
+                while not self.is_set():
+                    rem = end - time.monotonic()
+                    if rem <= 0:
+                        return self.is_set()
+                    event.wait(min(0.1, rem))
+                return True
+
+        combined = _CombinedStopEvent()
 
         def progress(ratio: float, text: str) -> None:
             try:
@@ -908,7 +1035,7 @@ class ModelsPage(QWidget):
                 log.debug("下载进度回传失败", exc_info=True)
 
         try:
-            outcome = download_model(key, progress=progress, stop_event=event)
+            outcome = download_model(key, progress=progress, stop_event=combined)
         except ModelDownloadCancelled as exc:
             # 取消属于正常终态，不能落成「失败」把用户吓到。
             ctx.log(f"模型下载已取消：{key}")
@@ -967,6 +1094,10 @@ class ModelsPage(QWidget):
         key, row = self._row_for(task)
         if row is None:
             return
+        if task.cancel_flag:
+            ev = self._stop_events.get(key)
+            if ev is not None:
+                ev.set()
         if task.state == TaskState.RUNNING:
             row.set_download(task.progress, task.message or "")
         elif task.state == TaskState.PENDING:
@@ -986,7 +1117,8 @@ class ModelsPage(QWidget):
         # 否则 refresh() 会把「已取消 / 下载失败」抹成「未下载」。
         self.refresh()
         if task.state == TaskState.DONE:
-            row.set_message("下载完成")
+            if self._present(key):
+                row.set_message("下载完成")
         elif task.state == TaskState.CANCELLED:
             row.set_message("已取消")
         else:
@@ -1032,14 +1164,14 @@ class ModelsPage(QWidget):
 
     @safe
     def _tick(self) -> None:
-        # 页面不可见时轮询纯属空转；设备显存每 5 秒刷新一次即可，
+        # 页面不可见时轮询纯属空转；设备显存每 5 秒在后台刷新一次即可，
         # 且仅在权重存在状态真的发生变化时才刷新卡片，避免每 1s 无效重绘和刷日志。
         if not self.isVisible():
             return
         now = time.monotonic()
         if now - getattr(self, "_last_hw_poll", 0.0) >= 5.0:
             self._last_hw_poll = now
-            self._refresh_device_hint(force=False)
+            self._poll_device_hint_async(force=False)
         changed = False
         for key, row in self._rows.items():
             if row.downloading:
@@ -1058,10 +1190,29 @@ class ModelsPage(QWidget):
         super().showEvent(event)
         self._load_sep_model()
         self._refresh_dir_label()
-        self._refresh_device_hint()
+        if not self._tier_initialized:
+            self._poll_device_hint_async(force=True)
+        else:
+            self._poll_device_hint_async(force=False)
         self.refresh()
 
+    def shutdown(self) -> None:
+        """供主窗口关闭流程同步唤醒全部下载停止事件并停表。"""
+        self._dead = True
+        self._alive[0] = False
+        for ev in list(self._stop_events.values()):
+            try:
+                ev.set()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._timer.stop()
+        except RuntimeError:
+            pass
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._dead = True
+        self._alive[0] = False
         self._cancel_all()
         self._timer.stop()
         if self._owns_tm:
@@ -1075,8 +1226,17 @@ class ModelsPage(QWidget):
 
     @safe
     def _on_destroyed(self) -> None:
-        self._cancel_all()
-        self._timer.stop()
+        self._dead = True
+        self._alive[0] = False
+        for ev in list(self._stop_events.values()):
+            try:
+                ev.set()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._timer.stop()
+        except RuntimeError:
+            pass
         if self._owns_tm:
             try:
                 self._tm.shutdown()
