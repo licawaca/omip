@@ -18,7 +18,7 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工具 (Audio to MI
 
 ---
 
-omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与分轨扒谱桌面工具，可以把 MP3 / WAV / FLAC 或视频音轨转成钢琴 MIDI：导入音频（或视频音轨） -> 音轨分离 -> 钢琴转写 -> 内置钢琴卷帘 MIDI 编辑器微调 -> 实时试听与导出标准 MIDI / 分轨音频。
+omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与分轨扒谱桌面工具，可以把 MP3 / WAV / FLAC 等常见音频转成钢琴 MIDI：导入音频 -> 音轨分离 -> 钢琴转写 -> 钢琴卷帘预览与 BPM / 版本切换 -> 实时混音试听与导出标准 MIDI / 分轨音频。
 
 有 NVIDIA 独显时自动开启 CUDA 加速；无独显、核显或老驱动环境自动无感回退到 CPU，使用内置的 **Transkun 2.0** 也能正常出稿。
 
@@ -32,7 +32,7 @@ omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与�
   - **Aria-AMT**（旗舰）：基于 EleutherAI 百万级真实录音训练，面对网录翻弹、大混响和不同音色时延音更自然。
   - 工作台支持一键切换引擎，并在设置页调节转写阈值与后处理参数。
 - **三档音源分离（Demucs）**：支持 `htdemucs_6s`（6 轨，含独立钢琴与吉他轨）、`htdemucs`（标准 4 轨）和 `htdemucs_ft`（4 模型集成高质版），支持分轨试听、静音/独奏、混音及单独导出 WAV / FLAC / MP3 / OGG。
-- **工作台与可视化编辑**：包含工作台、任务队列、模型管理与设置 4 个页面；原曲波形时间轴与钢琴卷帘同步缩放滚动，带 BPM 侦测与音符起止/音高/力度编辑；支持 17 种常见音频扩展名导入（非 WAV 格式需系统安装 FFmpeg）。
+- **工作台与可视化预览**：包含工作台、任务队列、模型管理与设置 4 个页面；原曲波形时间轴与钢琴卷帘同步缩放滚动，支持播放头点击/拖动定位、BPM 自动侦测与手动微调、原始/后处理版本对比；支持 17 种常见音频扩展名导入（非 WAV 格式需系统安装 FFmpeg）。
 - **内置软波表实时试听**：内置 `MuseScore_General.sf3`（支持自定义 SoundFont），支持原曲与 MIDI 混音比例调节和主输出音量控制。
 - **显存管理与深色界面**：按显存自动推荐模型组合，加载新 GPU 模型前自动释放旧权重，降低 4G / 6G / 8G 显卡 OOM 风险；原生深色界面适配 Windows 11 暗色标题栏。
 
@@ -49,7 +49,7 @@ omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与�
 
 ### 安装步骤
 
-1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（约 30.27 MB）。  
+1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（约 30.28 MB）。  
    安装包体积来自程序源码、内置 `uv.exe` 依赖管理器与 `MuseScore_General.sf3` 音色库，不含 PyTorch / CUDA 与模型权重。
 2. 双击运行安装向导：
    - 选择安装位置（默认 `%LOCALAPPDATA%\Programs\omip`，无需管理员权限，可自由修改）。
@@ -99,7 +99,7 @@ omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与�
 
 ## FFmpeg（推荐自行安装）
 
-因许可证原因，安装包**不捆绑 FFmpeg**。如需解码 MP3 / FLAC / M4A / OPUS 或视频音轨等格式，推荐安装 LGPL 构建：
+因许可证原因，安装包**不捆绑 FFmpeg**。如需解码 MP3 / FLAC / M4A / OPUS 等非 WAV 音频格式，推荐安装 LGPL 构建：
 
 ```powershell
 winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
@@ -141,7 +141,7 @@ python -m venv .venv
 .venv\Scripts\python.exe bootstrap\check_env.py --json --quiet
 ```
 
-运行全量自动化测试（40 项测试文件）：
+运行全量自动化测试（41 项测试文件）：
 
 ```powershell
 .venv\Scripts\python.exe tools\run_all_tests.py
