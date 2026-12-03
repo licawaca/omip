@@ -33,8 +33,8 @@ import sys
 #: 合成分块大小（秒）：既保证进度刷新 / 取消响应足够及时，又减少 Python 循环开销。
 RENDER_CHUNK_SECONDS = 2.0
 
-#: 同时发声复音上限（TinySoundFont max_voices，落在需求要求的 64~96 区间）。
-MAX_POLYPHONY = 96
+#: 同时发声复音上限（TinySoundFont max_voices，适配 CC64 延音踏板防偷音）。
+MAX_POLYPHONY = 224
 
 #: 单音符最大时长（秒）：更长的音符视为异常（未闭合 note_off / 巨型 sustained
 #: pad），截断到该上限，避免单个音符无限占用复音与磁盘空间。
@@ -254,12 +254,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--gain", type=float, default=1.0)
     parser.add_argument("--normalize", action="store_true", default=True)
     parser.add_argument("--no-normalize", dest="normalize", action="store_false")
-    parser.add_argument("--target-peak", type=float, default=0.95)
-    parser.add_argument("--max-gain", type=float, default=64.0)
-    parser.add_argument("--target-rms-dbfs", type=float, default=-13.0)
-    parser.add_argument("--max-gain-db", type=float, default=36.0)
-    parser.add_argument("--limiter-knee", type=float, default=0.75)
-    parser.add_argument("--limiter-ceiling", type=float, default=0.95)
+    parser.add_argument("--target-peak", type=float, default=0.94)
+    parser.add_argument("--max-gain", type=float, default=128.0)
+    parser.add_argument("--target-rms-dbfs", type=float, default=-11.2)
+    parser.add_argument("--max-gain-db", type=float, default=42.0)
+    parser.add_argument("--limiter-knee", type=float, default=0.84)
+    parser.add_argument("--limiter-ceiling", type=float, default=0.94)
     parser.add_argument("--silence-floor", type=float, default=1e-3)
     parser.add_argument("--max-polyphony", type=int, default=MAX_POLYPHONY)
     parser.add_argument("--max-note-seconds", type=float, default=MAX_NOTE_SECONDS)

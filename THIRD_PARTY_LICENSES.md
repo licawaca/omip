@@ -14,15 +14,17 @@
 | 资产 | 位置 | 许可证 |
 | --- | --- | --- |
 | MuseScore_General.sf3 | `src/midi_ai/resources/fonts/` | MIT（FluidR3 音色库衍生，含完整署名），文本见 `resources/licenses/MuseScore_General_License.md` |
-| 应用图标 | `src/midi_ai/resources/icons/app_icon.ico` | 项目自有（见 `resources/licenses/`） |
+| 应用图标与矢量标识 | `src/midi_ai/resources/icons/app_icon.ico`、`omip_wordmark_*.svg` | 项目自有（见 `resources/licenses/`） |
 
-## 2. GUI 框架
+## 2. 桌面宿主与前端框架（Tauri 2 + React + OJO Design）
 
 | 组件 | 版本 | 许可证 |
 | --- | --- | --- |
-| PySide6-Essentials / PySide6-Addons / shiboken6 | 6.12.0 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only |
+| Tauri 2（`tauri` / `tauri-plugin-dialog`） | 2.x | Apache-2.0 OR MIT |
+| React / ReactDOM / Vite / Tailwind CSS / lucide-react | 19.x / 6.x / 3.x / 0.475+ | MIT / ISC |
+| uiverse-io/galaxy（精选 UI 组件原型） | — | MIT（前端组件经 Token 化清洗复用，保留于 `frontend/src/components/ui/` 并署名） |
 
-> PySide6 以 LGPLv3 分发。动态链接使用不要求开放本项目源码；分发二进制时请保留其许可证与版权声明。
+> 自 v1.0.0 起，旧版 PySide6 / Qt GUI 依赖已全面退场；前端桌面宿主采用系统内置 Microsoft Edge WebView2 运行时。
 
 ## 3. 运行时 Python 依赖（按许可证归类）
 
@@ -59,6 +61,11 @@
 | mido | 1.3.3 |
 | pretty_midi | 0.2.11.post0 |
 | tinysoundfont | 0.3.7 |
+| fastapi / starlette / pydantic | >=0.115 |
+| uvicorn / websockets | >=0.30 |
+| rotary-embedding-torch | >=0.8 |
+| BS-RoFormer（代码） | 内嵌适配（MIT） |
+| ByteDance High-Res Piano（代码） | 内嵌适配（MIT） |
 | einops | 0.8.2 |
 | julius | 0.2.8 |
 | moduleconf | 0.1.4 |
@@ -113,6 +120,7 @@
 | soxr | 1.1.0 | LGPL-2.1（libsoxr）/ BSD（PFFFT），仅以 wheel 链接形式依赖 |
 | lameenc | 1.9.0 | LGPL（LAME 编码封装） |
 | PyYAML | 6.0.3 | MIT |
+| cryptography | >=42.0 | Apache-2.0 OR BSD-3-Clause |
 | pycparser / cffi | 3.12 / 2.1.1 | BSD / MIT |
 
 > 上述为常见传递依赖中需要关注的条目；安装环境内每个包自带的 `licenses/` 与
@@ -130,7 +138,10 @@
 | --- | --- | --- |
 | Transkun 2.0 | MIT（见上游仓库） | 首次使用在「模型」页初始化/下载 |
 | Aria-AMT（EleutherAI `piano-medium-double-1.0`） | Apache-2.0（内嵌推理适配署名见 `resources/licenses/Aria_AMT_Apache2_Notice.md`） | 首次使用在「模型」页下载 |
-| Demucs htdemucs / htdemucs_6s / htdemucs_ft | MIT | 同上 |
+| ByteDance High-Res Piano（权重 `CRNN_note_F1=0.9677_pedal_F1=0.9186.pth`） | **CC BY 4.0**（代码 MIT，权重作者 Qiuqiang Kong et al.） | 随界面与许可清单如实署名作者（Qiuqiang Kong et al.） |
+| BS-RoFormer-SW 6 轨 & BS-RoFormer 4 轨 | 代码 **MIT** / 社区权重以源仓库声明为准 | `BS-Rofo-SW-Fixed`（enerjazzer/ZFTurbo 社区）；`ep_17_sdr_9.6568`（ZFTurbo） |
+| Demucs htdemucs / htdemucs_ft | MIT | 经典与轻量分离兜底 |
+| MuScriptor Medium（Kyutai & Mirelo） | **CC BY-NC 4.0**（仅限非商用，HF 受限仓库） | 须由用户自行在 Hugging Face 同意协议并配置个人 Read Token 后下载 |
 
 ## 6. 合规提示
 

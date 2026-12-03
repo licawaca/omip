@@ -1,11 +1,12 @@
-"""音源分离：Demucs（htdemucs / htdemucs_6s / htdemucs_ft）。
+"""音源分离：BS-RoFormer（旗舰 6 轨/4 轨）+ Demucs（htdemucs / htdemucs_ft）。
 
-- ``demucs``：标准 4 轨（drums / bass / other / vocals），4G+ 推荐。
-- ``demucs_6s``：6 轨（含独立 piano / guitar），6G+ 推荐。
-- ``demucs_ft``：高质 4 轨精调 4 模型集成（更干净），6G+ 推荐。
+- ``bs_roformer_6s``：旗舰 6 轨（含独立 piano / guitar），默认推荐。
+- ``bs_roformer_4s``：旗舰 4 轨（MUSDB18 均值 9.65 dB SDR）。
+- ``demucs_ft``：高质 4 轨精调 4 模型集成（经典对比）。
+- ``demucs``：标准 4 轨（轻量兜底）。
 
 显存保护：
-- 空闲显存偏低时自动缩小切片；CUDA OOM 时自动降档并回退 CPU 完成分离。
+- 空闲显存偏低或 CUDA OOM 时自动降档缩小切片 / 重叠次数，再不足自动回退 CPU。
 """
 
 from __future__ import annotations
@@ -56,12 +57,13 @@ class Stem:
 STEM_DISPLAY = {
     "drums": "鼓",
     "bass": "贝斯",
-    "other": "其他",
+    "other": "其他伴奏",
     "vocals": "人声",
     "guitar": "吉他",
     "piano": "钢琴",
-    "piano+other": "钢琴+其他",
+    "piano+other": "钢琴+其他伴奏",
     "instrumental": "伴奏",
+    "original": "原曲直转",
 }
 
 
@@ -111,7 +113,7 @@ def analyze_stems_for_piano(stems: list[Stem] | None) -> StemPianoDiagnosis:
     po_total = p_piano + p_other
     other_in_po_share = (p_other / po_total) if po_total > 1e-12 else 0.0
 
-    if non_po_share < 0.05 and piano_share >= 0.20:
+    if non_po_share < 0.05 and piano_share >= 0.20 and other_share < 0.25:
         return StemPianoDiagnosis(
             kind="solo_piano",
             piano_share=piano_share,
@@ -134,6 +136,32 @@ def analyze_stems_for_piano(stems: list[Stem] | None) -> StemPianoDiagnosis:
             recommended_source="piano+other",
             summary=(
                 "6 轨分离的「钢琴」轨几乎没声音，琴声大概率被分进了「其他」轨，"
+                "已自动为您选好「钢琴+其他（防漏音）」。"
+            ),
+        )
+    if non_po_share < 0.05 and piano_share >= 0.20 and other_share >= 0.25:
+        return StemPianoDiagnosis(
+            kind="piano_leaked_mixed",
+            piano_share=piano_share,
+            other_share=other_share,
+            non_po_share=non_po_share,
+            other_in_po_share=other_in_po_share,
+            recommended_source="piano",
+            summary=(
+                "检测到「其他伴奏」轨含有较明显的弦乐/管乐等旋律，已默认选用纯净「钢琴」轨避免串音错音；"
+                "若确认为纯钢琴曲且听出漏音，可在上方手动改选「钢琴+其他（防漏音）」。"
+            ),
+        )
+    if non_po_share < 0.05:
+        return StemPianoDiagnosis(
+            kind="piano_empty",
+            piano_share=piano_share,
+            other_share=other_share,
+            non_po_share=non_po_share,
+            other_in_po_share=other_in_po_share,
+            recommended_source="piano+other",
+            summary=(
+                "这首歌几乎没有人声和乐队，但大部分琴声被分进了「其他伴奏」轨，"
                 "已自动为您选好「钢琴+其他（防漏音）」。"
             ),
         )
@@ -164,31 +192,34 @@ def analyze_stems_for_piano(stems: list[Stem] | None) -> StemPianoDiagnosis:
 def allowed_transcribe_sources(stems: list[Stem] | None) -> list[str]:
     """根据当前分离出的音轨，返回允许用于钢琴转写的音源 key 列表。
 
-    规则：
-    - 未分轨：返回空列表（不允许原曲直转 MIDI）；
-    - 6 轨分离（含 ``piano``）：仅允许 ``piano`` 与 ``piano+other``（若存在 ``other``）；
-    - 4 轨分离（不含 ``piano``）：仅允许 ``other``。
+    v1.0.0 起始终开放 ``"original"``（纯钢琴独奏原曲直转无分轨失真）：
+    - 未分轨：``["original"]``；
+    - 6 轨分离（含 ``piano``）：``["piano", "piano+other", "original"]``（若无 ``other`` 则 ``["piano", "original"]``）；
+    - 4 轨分离（不含 ``piano``）：``["other", "original"]``。
     """
     if not stems:
-        return []
+        return ["original"]
     keys = {s.key for s in stems}
     if "piano" in keys:
         allowed = ["piano"]
         if "other" in keys:
             allowed.append("piano+other")
+        allowed.append("original")
         return allowed
     if "other" in keys:
-        return ["other"]
-    return [s.key for s in stems]
+        return ["other", "original"]
+    return [s.key for s in stems] + ["original"]
 
 
 def recommended_transcribe_source(stems: list[Stem] | None) -> str:
-    """根据当前分离结果返回最合适的默认钢琴转写音源 key；未分轨返回空串。"""
+    """根据当前分离结果返回最合适的默认钢琴转写音源 key；未分轨推荐原曲直转。"""
     allowed = allowed_transcribe_sources(stems)
-    if not allowed:
-        return ""
+    if not stems:
+        return "original"
     if "piano" in allowed:
         diag = analyze_stems_for_piano(stems)
+        if diag.kind == "solo_piano":
+            return "original"
         if diag.recommended_source in allowed:
             return diag.recommended_source
         return "piano"
@@ -321,7 +352,8 @@ def mix_stems_to_wav(
 STEM_EXPORT_FILTERS = (
     "WAV 无损音频 (*.wav);;"
     "FLAC 无损音频 (*.flac);;"
-    "MP3 音频 (*.mp3);;"
+    "MP3 高品质音频 (*.mp3);;"
+    "M4A / AAC 音频 (*.m4a);;"
     "OGG 音频 (*.ogg)"
 )
 
@@ -330,6 +362,7 @@ STEM_EXPORT_FORMATS: dict[str, tuple[str, str | None]] = {
     ".wav": ("WAV", "PCM_16"),
     ".flac": ("FLAC", "PCM_16"),
     ".mp3": ("MP3", None),
+    ".m4a": ("FFMPEG_AAC", None),
     ".ogg": ("OGG", None),
 }
 
@@ -350,17 +383,48 @@ def default_stem_export_name(song_name: str, stem_key: str, ext: str = ".wav") -
 def infer_stem_export_ext(selected_filter: str) -> str:
     """根据保存对话框选中的格式过滤器推断扩展名（缺省回退 ``.wav``）。"""
     text = (selected_filter or "").lower()
-    for ext in (".flac", ".mp3", ".ogg", ".wav"):
+    for ext in (".flac", ".mp3", ".m4a", ".ogg", ".wav"):
         if f"*{ext}" in text:
             return ext
     return ".wav"
+
+
+def _export_via_ffmpeg(src: pathlib.Path, tmp: pathlib.Path, ext: str) -> bool:
+    """使用内置 ffmpeg 导出指定格式（如 320k MP3 或 256k AAC/M4A）；无 ffmpeg 时返回 False。"""
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    from ..config import ffmpeg_env  # noqa: PLC0415
+    from .audio import _resolve_ffmpeg  # noqa: PLC0415
+
+    ff = _resolve_ffmpeg()
+    if not ff:
+        return False
+
+    if ext == ".mp3":
+        codec_args = ["-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3"]
+    elif ext == ".m4a":
+        codec_args = ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", "-f", "ipod"]
+    else:
+        return False
+
+    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-vn", *codec_args, str(tmp)]
+    kwargs: dict = {
+        "env": ffmpeg_env(),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "check": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(cmd, **kwargs)
+    return tmp.is_file() and tmp.stat().st_size > 0
 
 
 def export_stem(
     stem_path: str | pathlib.Path,
     dest_path: str | pathlib.Path,
 ) -> pathlib.Path:
-    """把单条分离音轨另存为用户指定的音频文件（支持 WAV / FLAC / MP3 / OGG）。
+    """把单条分离音轨另存为用户指定的音频文件（支持 WAV / FLAC / MP3 / M4A / OGG）。
 
     - 源文件缺失时抛出 :class:`ExportError`；
     - 目标未写扩展名时自动补全 ``.wav``；
@@ -391,6 +455,31 @@ def export_stem(
     try:
         if ext == ".wav" and src.suffix.lower() == ".wav":
             shutil.copy2(src, tmp)
+        elif ext in (".m4a", ".mp3"):
+            used_ffmpeg = False
+            try:
+                used_ffmpeg = _export_via_ffmpeg(src, tmp, ext)
+            except Exception as ff_exc:
+                if ext == ".m4a":
+                    raise ExportError(f"FFmpeg 转换 M4A 失败：{ff_exc}") from ff_exc
+                used_ffmpeg = False
+
+            if not used_ffmpeg:
+                if ext == ".m4a":
+                    raise ExportError("当前系统未找到 ffmpeg，无法导出 M4A/AAC 格式，请改选 WAV / FLAC / MP3。")
+                import soundfile as sf  # noqa: PLC0415
+
+                fmt, subtype = STEM_EXPORT_FORMATS[ext]
+                with sf.SoundFile(str(src), mode="r") as reader:
+                    with sf.SoundFile(
+                        str(tmp),
+                        mode="w",
+                        samplerate=int(reader.samplerate),
+                        channels=int(reader.channels),
+                        format=fmt,
+                    ) as writer:
+                        for block in reader.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                            writer.write(block)
         else:
             import soundfile as sf  # noqa: PLC0415
 
@@ -438,25 +527,24 @@ def piano_track_status() -> tuple[bool, str]:
 
 
 def stem_model_note(
-    model_key: str = "demucs_6s",
+    model_key: str = "bs_roformer_6s",
     stems: list[Stem] | None = None,
 ) -> str:
     """按当前分离模型或实际音轨列表，返回界面展示的大白话说明。"""
     keys = {s.key for s in (stems or [])}
     if "piano" in keys:
         diag = analyze_stems_for_piano(stems)
+        if diag.kind == "solo_piano":
+            return "本曲听起来几乎只有钢琴声，推荐直接使用「原曲直转（float32）」以获得最高保真度。"
         if diag.summary:
             return diag.summary
         return "已提取独立「钢琴」轨，可直接开始转写钢琴 MIDI。"
     if keys:
-        return "4 轨分离已完成，钢琴声包含在「其他」轨里，已自动选好「分离：其他」供转写。"
-    if model_key == "demucs_6s":
-        return "当前使用 6 轨含钢琴模型，请先点「分离音轨」提取钢琴声部，再开始转写。"
-    if model_key == "demucs_ft":
-        return (
-            "高质 4 轨模型不单独拆钢琴，钢琴声在「其他」轨里；"
-            "请先点「分离音轨」，完成后将自动转写「其他」轨。"
-        )
+        return "4 轨分离已完成，钢琴声包含在「其他」轨里；若为纯钢琴曲也可改选「原曲直转」。"
+    if model_key in ("bs_roformer_6s", "demucs_6s"):
+        return "纯钢琴独奏推荐直接「原曲直转」；含人声/小提琴等伴奏可先用 BS-RoFormer 6 轨提取钢琴轨。"
+    if model_key in ("bs_roformer_4s", "demucs_ft"):
+        return "4 轨精分离模型适合拆出伴奏/人声/鼓/贝斯；纯钢琴曲建议直接「原曲直转」。"
     return PIANO_STEM_NOTE
 
 
@@ -826,18 +914,174 @@ class DemucsSeparator:
         return stems
 
 
+class RoformerSeparator:
+    """BS-RoFormer 6 轨 / 4 轨分离器（CUDA OOM 自适应降重叠/缩切片并回退 CPU）。"""
+
+    def __init__(self, model_manager: ModelManager | None = None):
+        self._mm = model_manager or default_model_manager()
+
+    def separate(
+        self,
+        audio_path: str | pathlib.Path,
+        out_dir: str | pathlib.Path,
+        device: str | None = None,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_cb: Callable[[], bool] | None = None,
+        model_key: str = "bs_roformer_6s",
+        num_overlap: int | None = None,
+        chunk_size: int | None = None,
+        before_write: Callable[[], None] | None = None,
+    ) -> list[Stem]:
+        from .roformer import separate_with_roformer  # noqa: PLC0415
+
+        src = pathlib.Path(audio_path)
+        if not src.exists():
+            raise SeparationError(f"音频不存在：{src}")
+        out_base = pathlib.Path(out_dir)
+        out_base.mkdir(parents=True, exist_ok=True)
+
+        eff_key = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
+        eff_device, _note = resolve_device(device or "auto")
+        try:
+            bundle = self._mm.load_roformer(
+                model_key=eff_key, device=eff_device, progress=progress_cb
+            )
+        except ModelLoadError as exc:
+            if eff_device == "cuda" and is_oom_error(exc):
+                log.warning("BS-RoFormer 加载显存不足，回退 CPU：%s", exc)
+                if progress_cb:
+                    progress_cb(0.04, "显存不足，已自动切换 CPU 完成分离")
+                self._mm.unload(eff_key)
+                empty_cache()
+                eff_device = "cpu"
+                bundle = self._mm.load_roformer(
+                    model_key=eff_key, device="cpu", progress=progress_cb
+                )
+            else:
+                raise
+
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
+
+        sr = int(bundle.sample_rate)
+        if progress_cb:
+            progress_cb(0.02, "解码音频")
+        data, _sr2 = decode_float(src, sample_rate=sr, channels=2)
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
+        if data.shape[0] == 1:
+            data = np.concatenate([data, data], axis=0)
+        elif data.shape[0] > 2:
+            data = data[:2]
+        total = int(data.shape[1])
+        if total <= 0:
+            raise SeparationError(f"解码后的音频为空：{src.name}")
+
+        raw_tracks: list[tuple[str, np.ndarray]] | None = None
+        base_chunk = int(chunk_size or bundle.chunk_size)
+        base_overlap = int(num_overlap or bundle.num_overlap)
+        try:
+            try:
+                raw_tracks = separate_with_roformer(
+                    bundle,
+                    data,
+                    chunk_size=base_chunk,
+                    num_overlap=base_overlap,
+                    progress_cb=progress_cb,
+                    cancel_cb=cancel_cb,
+                )
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                if eff_device != "cuda" or not is_oom_error(exc):
+                    raise SeparationError(f"BS-RoFormer 推理失败：{exc}") from exc
+
+                # 第 2 级兜底：减小 chunk_size 并降低 num_overlap 重试 CUDA
+                smaller_chunk = max(132300, min(base_chunk // 2, 264600))
+                smaller_overlap = min(base_overlap, 2)
+                log.warning(
+                    "BS-RoFormer CUDA OOM，缩小切片至 %d（overlap=%d）重试：%s",
+                    smaller_chunk, smaller_overlap, exc,
+                )
+                if progress_cb:
+                    progress_cb(0.05, "显存紧张，缩小切片重试分离")
+                empty_cache()
+                try:
+                    raw_tracks = separate_with_roformer(
+                        bundle,
+                        data,
+                        chunk_size=smaller_chunk,
+                        num_overlap=smaller_overlap,
+                        progress_cb=progress_cb,
+                        cancel_cb=cancel_cb,
+                    )
+                except TaskCancelled:
+                    raise
+                except Exception as exc2:
+                    if not is_oom_error(exc2):
+                        raise SeparationError(f"BS-RoFormer 推理失败：{exc2}") from exc2
+                    # 第 3 级兜底：释放 GPU 模型回退 CPU
+                    log.warning("BS-RoFormer CUDA 仍 OOM，自动回退 CPU：%s", exc2)
+                    if progress_cb:
+                        progress_cb(0.05, "显存不足，已自动切换 CPU 完成分离")
+                    bundle = None  # type: ignore[assignment]
+                    self._mm.unload(eff_key)
+                    empty_cache()
+                    cpu_bundle = self._mm.load_roformer(
+                        model_key=eff_key, device="cpu", progress=None
+                    )
+                    try:
+                        raw_tracks = separate_with_roformer(
+                            cpu_bundle,
+                            data,
+                            chunk_size=smaller_chunk,
+                            num_overlap=smaller_overlap,
+                            progress_cb=progress_cb,
+                            cancel_cb=cancel_cb,
+                        )
+                    except TaskCancelled:
+                        raise
+                    except Exception as exc3:
+                        raise SeparationError(
+                            f"BS-RoFormer CPU 回退推理失败：{exc3}"
+                        ) from exc3
+        finally:
+            empty_cache()
+
+        if progress_cb:
+            progress_cb(0.95, "写入音轨")
+        duration = total / sr
+        stems = _write_stems(
+            out_base, raw_tracks, sr, duration, before_write=before_write
+        )
+        if progress_cb:
+            progress_cb(1.0, "分离完成")
+        return stems
+
+
 def separate_audio(
     audio_path: str | pathlib.Path,
     out_dir: str | pathlib.Path,
-    model_key: str = "demucs_6s",
+    model_key: str = "bs_roformer_6s",
     device: str | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
     model_manager: ModelManager | None = None,
     before_write: Callable[[], None] | None = None,
 ) -> list[Stem]:
-    """统一音源分离入口（支持 Demucs 6 轨含钢琴 / 标准 4 轨 / 高质 4 轨）。"""
-    effective = model_key if model_key in ("demucs", "demucs_6s", "demucs_ft") else "demucs_6s"
+    """统一音源分离入口（支持 BS-RoFormer 6/4 轨与 Demucs）。"""
+    if model_key in ("bs_roformer_6s", "bs_roformer_4s", "demucs_6s"):
+        eff = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
+        return RoformerSeparator(model_manager).separate(
+            audio_path,
+            out_dir,
+            device=device,
+            progress_cb=progress_cb,
+            cancel_cb=cancel_cb,
+            model_key=eff,
+            before_write=before_write,
+        )
+    effective = model_key if model_key in ("demucs", "demucs_ft") else "demucs_ft"
     return DemucsSeparator(model_manager).separate(
         audio_path,
         out_dir,

@@ -49,16 +49,16 @@ def test_exact_touch_not_merged() -> None:
 
 
 def test_short_note_threshold() -> None:
-    """默认 30ms 阈值保留 30-50ms 的真实快速音符，只删更短的碎音。"""
+    """默认 10ms 阈值保留 12.5ms 单帧极速连击与齐奏重音，只删更短的毛刺碎音。"""
     raw = _project([
-        MidiNote(0.0, 0.04, 60),   # 40ms：保留
-        MidiNote(1.0, 1.02, 62),   # 20ms：删除
+        MidiNote(0.0, 0.0125, 60),  # 12.5ms：保留（MuScriptor 80Hz 单帧重音）
+        MidiNote(1.0, 1.006, 62),   # 6ms：删除
     ])
     final = process_project(raw, PostprocessParams())
     pitches = sorted(n.pitch for n in final.tracks[0].notes)
-    assert pitches == [60], f"应只保留 40ms 音符，实际 {pitches}"
+    assert pitches == [60], f"应保留 12.5ms 音符并滤除 6ms 毛刺，实际 {pitches}"
 
-    kept = process_project(raw, PostprocessParams(min_note_duration=0.01))
+    kept = process_project(raw, PostprocessParams(min_note_duration=0.005))
     assert kept.note_count == 2
     print("  最短音符阈值：PASS")
 

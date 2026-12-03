@@ -147,9 +147,13 @@ def _get_silent_intervals(wav: torch.Tensor) -> list[tuple[int, int]]:
     ref_pow = float(np.max(mse))
     if ref_pow <= 1e-14:
         return [(0, LEN_MS)]
-    amin = 1e-10
-    db = 10.0 * np.log10(np.maximum(mse, amin)) - 10.0 * np.log10(max(ref_pow, amin))
-    non_silent = db > -45.0
+    amin = 1e-12
+    abs_db = 10.0 * np.log10(np.maximum(mse, amin))
+    rel_db = abs_db - 10.0 * np.log10(max(ref_pow, amin))
+    # 双重静音判定：仅当帧能量同时低于窗口相对峰值 -52 dB 且绝对电平低于 -62 dBFS 时判为静音，
+    # 防止强弱高动态段落中真实 ppp 弱音被当成静音删除。
+    is_silent = (rel_db <= -52.0) & (abs_db <= -62.0)
+    non_silent = ~is_silent
 
     non_silent = np.concatenate(([True], non_silent, [True]))
     edges = np.diff(non_silent.astype(int))
@@ -245,7 +249,7 @@ def _process_silent_intervals(
     return res, new_prefix_len
 
 
-def _decode_single_segment(
+def _decode_single_segment_with_status(
     audio_seg: torch.Tensor,
     prefix: list[Token],
     model: AmtEncoderDecoder,
@@ -256,7 +260,7 @@ def _decode_single_segment(
     cache_dtype: torch.dtype,
     max_tokens: int = MAX_BLOCK_LEN,
     cancel_cb: CancelCb | None = None,
-) -> list[Token]:
+) -> tuple[list[Token], bool]:
     use_bf16 = device.type == "cuda" and cache_dtype == torch.bfloat16
     autocast_ctx = (
         torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
@@ -349,8 +353,119 @@ def _decode_single_segment(
                 break
 
         eos_at = int(eos_idxs[0].item())
-        end_pos = max_tokens - 1 if eos_at >= max_tokens else min(eos_at + 1, max_tokens)
-        return tokenizer.decode(seq[0, :end_pos].tolist())
+        hit_limit = eos_at >= max_tokens
+        end_pos = max_tokens - 1 if hit_limit else min(eos_at + 1, max_tokens)
+        return tokenizer.decode(seq[0, :end_pos].tolist()), hit_limit
+
+
+def _decode_single_segment(
+    audio_seg: torch.Tensor,
+    prefix: list[Token],
+    model: AmtEncoderDecoder,
+    audio_transform: AriaAudioTransform,
+    tokenizer: AmtTokenizer,
+    *,
+    device: torch.device,
+    cache_dtype: torch.dtype,
+    max_tokens: int = MAX_BLOCK_LEN,
+    cancel_cb: CancelCb | None = None,
+) -> list[Token]:
+    tokens, _hit_limit = _decode_single_segment_with_status(
+        audio_seg,
+        prefix,
+        model,
+        audio_transform,
+        tokenizer,
+        device=device,
+        cache_dtype=cache_dtype,
+        max_tokens=max_tokens,
+        cancel_cb=cancel_cb,
+    )
+    return tokens
+
+
+def _normalize_mono_tensor(wav: np.ndarray | torch.Tensor) -> torch.Tensor:
+    if isinstance(wav, np.ndarray):
+        arr = np.asarray(wav, dtype=np.float32)
+        if arr.ndim > 2:
+            raise ValueError(f"不支持超过 2 维的音频数组：{arr.shape}")
+        if arr.ndim == 2:
+            axis = 0 if (arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]) else 1
+            arr = arr.mean(axis=axis)
+        return torch.from_numpy(np.ascontiguousarray(arr))
+    tensor = wav.detach().to(dtype=torch.float32, device="cpu")
+    if tensor.ndim > 2:
+        raise ValueError(f"不支持超过 2 维的音频张量：{tuple(tensor.shape)}")
+    if tensor.ndim == 2:
+        dim = 0 if (tensor.shape[0] <= 8 and tensor.shape[1] > tensor.shape[0]) else -1
+        tensor = tensor.mean(dim=dim)
+    return tensor.contiguous()
+
+
+def _find_safe_cutoff_ms(
+    seq: list[Token],
+    *,
+    min_ms: int = 2000,
+    max_ms: int = 15000,
+) -> int:
+    """在撞 MAX_BLOCK_LEN 上限时寻找最后一个安全的完整事件时间点（ms）。"""
+    onsets: list[int] = []
+    closed_onsets: list[int] = []
+    for idx_t, tok in enumerate(seq):
+        if not isinstance(tok, tuple) or len(tok) != 2:
+            continue
+        if tok[0] == "onset":
+            t_ms = int(tok[1])
+            if min_ms <= t_ms <= max_ms:
+                onsets.append(t_ms)
+                prev_tok = seq[idx_t - 1] if idx_t > 0 else None
+                if isinstance(prev_tok, tuple) and prev_tok[0] in ("off", "pedal"):
+                    closed_onsets.append(t_ms)
+    if closed_onsets:
+        return closed_onsets[-1]
+    if len(onsets) >= 2:
+        return onsets[-2]
+    if onsets:
+        return onsets[-1]
+    return max(min_ms, min(max_ms, 10000))
+
+
+def _filter_tokens_before_ms(tokens: list[Token], limit_ms: int, tokenizer: AmtTokenizer) -> list[Token]:
+    """仅保留完整且时间戳严格小于 limit_ms 的事件 token（用于撞上限安全回退）。"""
+    out: list[Token] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not isinstance(tok, tuple):
+            if tok not in (tokenizer.bos_tok, tokenizer.eos_tok, tokenizer.pad_tok):
+                out.append(tok)
+            i += 1
+            continue
+        kind = tok[0]
+        if kind == "prev":
+            out.append(tok)
+            i += 1
+            continue
+        if kind in ("on", "off", "pedal"):
+            if i + 1 < n and isinstance(tokens[i + 1], tuple) and tokens[i + 1][0] == "onset":
+                t_ms = int(tokens[i + 1][1])
+                if kind == "on":
+                    if t_ms >= limit_ms:
+                        break
+                    if i + 2 < n and isinstance(tokens[i + 2], tuple) and tokens[i + 2][0] == "vel":
+                        out.extend((tok, tokens[i + 1], tokens[i + 2]))
+                        i += 3
+                        continue
+                    break
+                if t_ms > limit_ms:
+                    break
+                out.extend((tok, tokens[i + 1]))
+                i += 2
+                continue
+            break
+        i += 1
+    return out
 
 
 def _empty_piano_midi() -> mido.MidiFile:
@@ -373,7 +488,9 @@ def transcribe_waveform(
     cancel_cb: CancelCb | None = None,
     max_tokens_per_chunk: int = MAX_BLOCK_LEN,
 ) -> mido.MidiFile:
-    """将 16 kHz 单声道波形转写为 mido.MidiFile。"""
+    """将 16 kHz 单声道波形转写为 mido.MidiFile（物理键长 + CC64 延音踏板）。"""
+    from .audio import N_SAMPLES  # noqa: PLC0415
+
     tok = tokenizer or AmtTokenizer()
     device = model.device
     transform = (audio_transform or AriaAudioTransform()).to(device)
@@ -384,44 +501,44 @@ def transcribe_waveform(
     else:
         cache_dtype = torch.float32
 
-    total_samples = 0
-    if isinstance(wav, np.ndarray):
-        arr = np.asarray(wav)
-        if arr.ndim == 2:
-            total_samples = arr.shape[1] if (arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]) else arr.shape[0]
-        elif arr.ndim == 1:
-            total_samples = arr.shape[0]
-    elif hasattr(wav, "shape") and len(wav.shape) >= 1:
-        if len(wav.shape) == 2:
-            total_samples = int(wav.shape[1] if (wav.shape[0] <= 8 and wav.shape[1] > wav.shape[0]) else wav.shape[0])
-        else:
-            total_samples = int(wav.shape[0])
-    audio_len_ms = max(1, int(round(total_samples * 1000.0 / SAMPLE_RATE))) if total_samples > 0 else 0
-
-    segments = slice_audio_segments(wav, stride_factor=STRIDE_FACTOR, pad_last=True)
-    if not segments:
+    mono = _normalize_mono_tensor(wav)
+    total_samples = int(mono.shape[0])
+    if total_samples == 0:
         return _empty_piano_midi()
+    audio_len_ms = max(1, int(round(total_samples * 1000.0 / SAMPLE_RATE)))
 
     seq: list[Token] = [tok.bos_tok]
     concat_seq: list[Token] = [tok.bos_tok]
-    total_segs = len(segments)
+    cursor_ms = 0
+    prev_carried_ms = 0
+    max_iters = max(16, (audio_len_ms // 1000) + 32)
 
     try:
-        for seg_idx, curr_seg in enumerate(segments):
+        for seg_idx in range(max_iters):
             if cancel_cb is not None and cancel_cb():
                 raise TaskCancelled("用户取消转写")
+            cursor_samples = int(round(cursor_ms * SAMPLE_RATE / 1000.0))
+            if cursor_samples >= total_samples:
+                break
+
             if progress_cb is not None:
-                frac = seg_idx / max(1, total_segs)
+                frac = min(1.0, cursor_ms / max(1, audio_len_ms))
                 progress_cb(
                     0.08 + 0.84 * frac,
-                    f"Aria-AMT 转写中 {seg_idx + 1}/{total_segs} 段",
+                    f"Aria-AMT 转写中 {cursor_ms / 1000:.0f}s / {audio_len_ms / 1000:.0f}s",
+                )
+
+            curr_seg = mono[cursor_samples : cursor_samples + N_SAMPLES]
+            if curr_seg.shape[0] < N_SAMPLES:
+                curr_seg = torch.nn.functional.pad(
+                    curr_seg, (0, N_SAMPLES - int(curr_seg.shape[0])), value=0.0
                 )
 
             init_idx = len(seq)
             silent_intervals = _get_silent_intervals(curr_seg)
             input_seq = copy.deepcopy(seq)
 
-            seq = _decode_single_segment(
+            seq, hit_limit = _decode_single_segment_with_status(
                 curr_seg,
                 seq,
                 model,
@@ -447,22 +564,59 @@ def transcribe_waveform(
                 seq = seq_adj
                 eff_init_idx = new_init_idx
 
+            while seq and seq[-1] in (tok.eos_tok, tok.pad_tok):
+                seq = seq[:-1]
+
+            remaining_ms = (total_samples - cursor_samples) * 1000.0 / SAMPLE_RATE
+            if hit_limit:
+                # 动态推进游标：仅提交最后一个安全完整时间点之前的 token，清空历史 prefix 防止反复撞 4096 上限
+                safe_ms = _find_safe_cutoff_ms(
+                    seq,
+                    min_ms=max(2000, prev_carried_ms + 500),
+                    max_ms=15000,
+                )
+                log.warning(
+                    "Aria-AMT 第 %d 段触及 %d token 上限（cursor=%dms），动态截断推进至 +%dms",
+                    seg_idx,
+                    max_tokens_per_chunk,
+                    cursor_ms,
+                    safe_ms,
+                )
+                tail_tokens = _filter_tokens_before_ms(seq[eff_init_idx:], safe_ms, tok)
+                concat_seq += _shift_onset(tail_tokens, cursor_ms)
+                try:
+                    safe_seq = [tok.bos_tok] + _filter_tokens_before_ms(seq, safe_ms, tok)
+                    next_seq = _truncate_seq(safe_seq, safe_ms, safe_ms, tok)
+                except Exception:  # noqa: BLE001
+                    next_seq = [tok.bos_tok]
+                max_prefix = max(16, max_tokens_per_chunk // 4)
+                if len(next_seq) > max_prefix:
+                    next_seq = [tok.bos_tok]
+                seq = [tok.bos_tok] if not next_seq else next_seq
+                cursor_ms += safe_ms
+                prev_carried_ms = 0
+                continue
+
+            tail_tokens = [
+                t for t in seq[eff_init_idx:] if t not in (tok.eos_tok, tok.pad_tok)
+            ]
+            concat_seq += _shift_onset(tail_tokens, cursor_ms)
+
+            if remaining_ms <= (LEN_MS - CHUNK_LEN_MS):
+                break
+
             try:
                 next_seq = _truncate_seq(seq, CHUNK_LEN_MS, LEN_MS - CHUNK_LEN_MS, tok)
             except Exception as exc:  # noqa: BLE001
                 log.debug("Aria-AMT 第 %d 段衔接恢复：%s", seg_idx, exc)
                 try:
-                    seq = _truncate_seq(input_seq, CHUNK_LEN_MS - 2, CHUNK_LEN_MS, tok)
+                    next_seq = _truncate_seq(input_seq, CHUNK_LEN_MS - 2, CHUNK_LEN_MS, tok)
                 except Exception:  # noqa: BLE001
-                    seq = [tok.bos_tok]
-            else:
-                while seq and seq[-1] in (tok.eos_tok, tok.pad_tok):
-                    seq = seq[:-1]
-                tail_tokens = [
-                    t for t in seq[eff_init_idx:] if t not in (tok.eos_tok, tok.pad_tok)
-                ]
-                concat_seq += _shift_onset(tail_tokens, seg_idx * CHUNK_LEN_MS)
-                seq = [tok.bos_tok] if len(next_seq) <= 1 else next_seq
+                    next_seq = [tok.bos_tok]
+
+            seq = [tok.bos_tok] if len(next_seq) <= 1 else next_seq
+            cursor_ms += CHUNK_LEN_MS
+            prev_carried_ms = CHUNK_LEN_MS
     finally:
         model.decoder.clear_cache()
 
@@ -479,4 +633,5 @@ def transcribe_waveform(
     len_ms = max(last_onset, audio_len_ms, 1)
     mid_dict = tok.detokenize(concat_seq, len_ms=len_ms)
     mid_dict.remove_redundant_pedals()
+    # 默认不调用 resolve_pedal()：保持物理键长与真实 CC64 延音踏板事件分离输出
     return mid_dict.to_midi()

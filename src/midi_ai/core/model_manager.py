@@ -29,10 +29,17 @@ import torch
 from ..config import (
     DEMUCS_MODEL_NAME,
     aria_amt_weight_path,
+    bytedance_weight_path,
     demucs_repo_dir,
     find_model_weight,
+    has_hf_token,
+    load_hf_token,
+    mask_secret,
+    muscriptor_model_dir,
+    roformer_weight_and_config,
     transkun_conf_path,
     transkun_weight_path,
+    weight_file_complete,
 )
 from ..exceptions import ModelLoadError
 from ..logging_setup import get_logger
@@ -392,6 +399,182 @@ class ModelManager:
         log.info("Aria-AMT 已加载到 %s", device)
         return model
 
+    def load_roformer(
+        self,
+        model_key: str = "bs_roformer_6s",
+        device: str | None = None,
+        progress: _PROGRESS | None = None,
+    ) -> Any:
+        """加载 BS-RoFormer（6 轨或 4 轨）并保持单模型 GPU 驻留。"""
+        _apply_torch_cpu_headroom()
+        key = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
+        if key not in ("bs_roformer_6s", "bs_roformer_4s"):
+            raise ModelLoadError(f"不支持的 RoFormer 模型：{model_key}")
+        eff_device, _note = resolve_device(device or "auto")
+        cached = self._reuse_if_loaded(key, eff_device)
+        if cached is not None:
+            return cached
+        if eff_device.startswith("cuda"):
+            self._evict_gpu_models(key)
+
+        if progress:
+            progress(0.05, f"检查 {key} 权重与 YAML 配置")
+        if find_model_weight(key) is None:
+            raise ModelLoadError(f"{key} 权重或 YAML 配置缺失或不完整，请先在模型中心下载")
+
+        ckpt_path, yaml_path = roformer_weight_and_config(key)
+        try:
+            from .roformer import load_roformer_bundle  # noqa: PLC0415
+
+            if progress:
+                progress(0.25, f"加载 {key} 模型权重")
+            bundle = load_roformer_bundle(ckpt_path, yaml_path, device=eff_device)
+        except ModelLoadError:
+            gc.collect()
+            empty_cache()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            gc.collect()
+            empty_cache()
+            raise ModelLoadError(f"{key} 加载失败：{exc}") from exc
+
+        display = "BS-RoFormer 6 轨" if key == "bs_roformer_6s" else "BS-RoFormer 4 轨"
+        with self._lock:
+            self._models[key] = bundle
+            self._info[key] = ModelInfo(
+                key=key,
+                name=display,
+                kind="separation",
+                device=eff_device,
+                loaded=True,
+                detail=f"sources={','.join(bundle.instruments)} · sr={bundle.sample_rate}",
+                extra={
+                    "sources": list(bundle.instruments),
+                    "samplerate": bundle.sample_rate,
+                },
+            )
+        log.info("%s 已加载到 %s", display, eff_device)
+        return bundle
+
+    def load_bytedance_hr(
+        self,
+        device: str | None = None,
+        progress: _PROGRESS | None = None,
+    ) -> Any:
+        """加载 ByteDance High-Res 钢琴转写模型（纯 PyTorch 内嵌）。"""
+        _apply_torch_cpu_headroom()
+        key = "bytedance_hr"
+        eff_device, _note = resolve_device(device or "auto")
+        cached = self._reuse_if_loaded(key, eff_device)
+        if cached is not None:
+            return cached
+        if eff_device.startswith("cuda"):
+            self._evict_gpu_models(key)
+
+        if progress:
+            progress(0.05, "检查 ByteDance High-Res 权重")
+        if find_model_weight(key) is None:
+            raise ModelLoadError("ByteDance High-Res 权重缺失或不完整，请先在模型中心下载")
+        weight = pathlib.Path(bytedance_weight_path())
+        try:
+            from .piano_engines.bytedance_hr import load_bytedance_model  # noqa: PLC0415
+
+            if progress:
+                progress(0.25, "加载 ByteDance High-Res 网络")
+            model = load_bytedance_model(weight, device=eff_device)
+        except ModelLoadError:
+            gc.collect()
+            empty_cache()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            gc.collect()
+            empty_cache()
+            raise ModelLoadError(f"ByteDance High-Res 加载失败：{exc}") from exc
+
+        with self._lock:
+            self._models[key] = model
+            self._info[key] = ModelInfo(
+                key=key,
+                name="ByteDance High-Res",
+                kind="transcription",
+                device=eff_device,
+                loaded=True,
+                detail=f"{weight.name} · 16000Hz · Note+Pedal",
+                extra={"checkpoint": str(weight)},
+            )
+        log.info("ByteDance High-Res 已加载到 %s", eff_device)
+        return model
+
+    def load_muscriptor(
+        self,
+        device: str | None = None,
+        progress: _PROGRESS | None = None,
+    ) -> Any:
+        """加载 MuScriptor Medium（统一定向模型目录 + 单模型 GPU 驻留）。"""
+        _apply_torch_cpu_headroom()
+        key = "muscriptor_medium"
+        eff_device, _note = resolve_device(device or "auto")
+        cached = self._reuse_if_loaded(key, eff_device)
+        if cached is not None:
+            return cached
+        if eff_device.startswith("cuda"):
+            self._evict_gpu_models(key)
+
+        if progress:
+            progress(0.08, "检查 MuScriptor Medium 模型权重与环境")
+        token = load_hf_token()
+        cache_dir = muscriptor_model_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = str(cache_dir)
+        os.environ["HF_HUB_CACHE"] = str(cache_dir)
+        os.environ["HUGGINGFACE_HUB_CACHE"] = str(cache_dir)
+        if token:
+            os.environ["HF_TOKEN"] = token
+
+        local_weights = cache_dir / "model.safetensors"
+        ok_weights, _reason = weight_file_complete(local_weights)
+        if not ok_weights:
+            if not has_hf_token():
+                raise ModelLoadError(
+                    "MuScriptor Medium 尚未配置 HF 密钥并下载模型，请先前往「模型中心」完成 4 步配置密钥并下载（约 1.2 GB）。"
+                )
+            raise ModelLoadError(
+                "MuScriptor Medium 模型权重尚未下载或文件不完整，请先前往「模型中心」点击下载（约 1.2 GB）。"
+            )
+
+        try:
+            from muscriptor import TranscriptionModel  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            raise ModelLoadError(
+                f"MuScriptor Medium 模型权重已就绪，但缺少 muscriptor 运行包（{exc}）。请前往「模型中心 → MuScriptor Medium」点击「补装运行组件」。"
+            ) from exc
+
+        try:
+            if progress:
+                progress(0.3, "加载 MuScriptor Medium（约 1.2 GB）")
+            try:
+                model = TranscriptionModel.load_model(local_weights, device=eff_device)
+            except TypeError:
+                model = TranscriptionModel.load_model(local_weights)
+        except Exception as exc:  # noqa: BLE001
+            gc.collect()
+            empty_cache()
+            raise ModelLoadError(f"MuScriptor Medium 加载失败：{mask_secret(str(exc))}") from exc
+
+        with self._lock:
+            self._models[key] = model
+            self._info[key] = ModelInfo(
+                key=key,
+                name="MuScriptor Medium",
+                kind="transcription",
+                device=eff_device,
+                loaded=True,
+                detail=f"CC BY-NC 4.0 · cache={cache_dir}",
+                extra={"cache_dir": str(cache_dir)},
+            )
+        log.info("MuScriptor Medium 已加载到 %s", eff_device)
+        return model
+
     # ------------------------------------------------------------------
     # 释放
     # ------------------------------------------------------------------
@@ -406,6 +589,10 @@ class ModelManager:
         try:
             if hasattr(model, "decoder") and hasattr(model.decoder, "clear_cache"):
                 model.decoder.clear_cache()
+            if hasattr(model, "model") and hasattr(model.model, "cpu"):
+                model.model.cpu()
+            elif hasattr(model, "cpu"):
+                model.cpu()
         except Exception:
             pass
         try:

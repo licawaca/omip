@@ -15,10 +15,7 @@
 # - ffmpeg 是外部程序，不通过 pip 安装：Windows 将 ffmpeg.exe 加入系统 PATH，
 #   或放于仓库 tools\ffmpeg\ 供本地开发使用。
 
-# ── GUI ──────────────────────────────────────────────────────────────
-PySide6-Essentials>=6.6
-PySide6-Addons>=6.6
-shiboken6>=6.6
+# ── 图像处理（图标/预览辅助，PySide6 已于 v1.0.0 退场）───────────────
 pillow>=10.0
 
 # ── 音频 I/O 与 DSP ──────────────────────────────────────────────────
@@ -45,3 +42,9 @@ mir-eval>=0.6
 pyyaml>=5.1
 tqdm>=4.60
 safetensors>=0.4
+einops>=0.8
+rotary-embedding-torch>=0.8
+fastapi>=0.115
+uvicorn[standard]>=0.30
+websockets>=12.0
+cryptography>=42.0

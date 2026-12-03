@@ -1,0 +1,56 @@
+/* omip v0.1.0 原版深海黑曜石暗色体系（仅保留深色模式，彻底移除浅色主题）
+ * 设计色板：#0b0e14 -> #11151d -> #171c27 -> #1f2634 -> #28303f，经典通透蓝 #5b9dff
+ */
+
+:root {
+  --color-bg: #0b0e14;
+  --color-surface: #11151d;
+  --color-surface-elevated: #171c27;
+  --color-surface-active: #1f2634;
+  --color-surface-hover: #28303f;
+  --color-border: #232b3a;
+  --color-border-strong: #33405a;
+  --color-luster: rgba(233, 237, 245, 0.06);
+  --color-sheen: rgba(255, 255, 255, 0.14);
+
+  --color-primary: #5b9dff;
+  --color-primary-hover: #7db2ff;
+  --color-primary-active: #3c7ee0;
+  --color-primary-dim: #1e3a6e;
+  --color-primary-soft: rgba(91, 157, 255, 0.14);
+
+  --color-secondary: #3ddc97;
+  --color-secondary-hover: #5be6aa;
+
+  --color-text-primary: #e9edf5;
+  --color-text-secondary: #a8b2c2;
+  --color-text-disabled: #6f7a8c;
+
+  --color-success: #3ddc97;
+  --color-warning: #f5c451;
+  --color-error: #ff6b6b;
+
+  /* 音频与钢琴卷帘高辨识度语义通道色（与原版 v0.1.0 调色板对齐） */
+  --color-audio-orig: #3ddc97;
+  --color-audio-midi: #5b9dff;
+  --color-audio-pedal: #7db2ff;
+  --color-audio-stem: #f5c451;
+  --color-audio-playhead: #5b9dff;
+
+  --color-stem-piano: #5b9dff;
+  --color-stem-vocals: #f472b6;
+  --color-stem-drums: #f5c451;
+  --color-stem-bass: #38bdf8;
+  --color-stem-guitar: #3ddc97;
+  --color-stem-other: #fb923c;
+
+  /* 物理弹性动画曲线（60fps GPU 合成） */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.36), 0 6px 16px rgba(0, 0, 0, 0.28);
+  --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(233, 237, 245, 0.07);
+  --shadow-dropdown: 0 12px 28px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-modal: 0 20px 46px rgba(0, 0, 0, 0.72);
+  color-scheme: dark;
+}

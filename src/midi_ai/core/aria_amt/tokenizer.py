@@ -302,7 +302,7 @@ class AmtTokenizer:
             )
 
             if tok_1_type == "prev":
-                raise ValueError("在 <S> 后出现意外的 prev token")
+                continue
             if tok_1_type == "pedal":
                 if tok_2_type != "onset":
                     continue
@@ -315,16 +315,33 @@ class AmtTokenizer:
                     }
                 )
             elif tok_1_type == "on":
-                if (tok_2_type, tok_3_type) != ("onset", "vel"):
-                    raise ValueError(
-                        f"意外的 note-on 序列：{tok_1}, {tok_2}, {tok_3}"
-                    )
-                notes_to_close[int(tok_1_data)] = (int(tok_2_data), int(tok_3_data))
+                if tok_2_type != "onset":
+                    continue
+                pitch_i = int(tok_1_data)
+                start_i = int(tok_2_data)
+                vel_i = int(tok_3_data) if tok_3_type == "vel" else 64
+                prev_open = notes_to_close.pop(pitch_i, None)
+                if prev_open is not None:
+                    p_start, p_vel = prev_open
+                    if start_i > p_start:
+                        p_end = min(start_i, p_start + 5000)
+                        note_msgs.append(
+                            {
+                                "type": "note",
+                                "data": {
+                                    "pitch": pitch_i,
+                                    "start": p_start,
+                                    "end": p_end,
+                                    "velocity": p_vel,
+                                },
+                                "tick": p_start,
+                                "channel": 0,
+                            }
+                        )
+                notes_to_close[pitch_i] = (start_i, vel_i)
             elif tok_1_type == "off":
                 if tok_2_type != "onset":
-                    raise ValueError(
-                        f"意外的 note-off 序列：{tok_1}, {tok_2}, {tok_3}"
-                    )
+                    continue
                 pending = notes_to_close.pop(int(tok_1_data), None)
                 if pending is None:
                     continue

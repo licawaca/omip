@@ -1,0 +1,334 @@
+@import "./tokens.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-size: 14px;
+    background-color: var(--color-bg);
+    color: var(--color-text-primary);
+    user-select: none;
+    -webkit-user-select: none;
+    overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  input,
+  textarea,
+  [contenteditable="true"],
+  [data-selectable="true"],
+  [data-selectable="true"] * {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  /* 隐藏 number input 默认微调上下箭头，避免小宽度输入框被挤裁 */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+
+  img,
+  button,
+  a {
+    -webkit-user-drag: none;
+  }
+
+  * {
+    border-color: var(--color-border);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 顶部 1px 柔和光泽内高光（Apple/Linear 表面层次感） */
+.ojo-surface-luster {
+  box-shadow: inset 0 1px 0 var(--color-luster), var(--shadow-panel);
+}
+
+/* 细滚动条（保持原版深海色系） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-primary);
+}
+
+/* uiverse-io/galaxy (MIT) — Buttons/0x-Sarthak_hungry-penguin-30.html 柔和斜向扫光动效适配 */
+.ojo-btn-sheen {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 180ms var(--ease-spring),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 180ms var(--ease-spring);
+}
+.ojo-btn-sheen::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    var(--color-sheen) 50%,
+    transparent 100%
+  );
+  transform: translateX(-160%) skewX(-18deg);
+  transition: transform 520ms var(--ease-spring);
+  pointer-events: none;
+}
+.ojo-btn-sheen:hover:not(:disabled)::before {
+  transform: translateX(260%) skewX(-18deg);
+}
+
+/* uiverse-io/galaxy (MIT) — Toggle-switches/Adir-SL_warm-falcon-58.html 真实滑块开关 */
+.ojo-switch {
+  --sw-size: 20px;
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface-elevated);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.36);
+  transition:
+    background-color 220ms var(--ease-spring),
+    border-color 220ms var(--ease-spring),
+    transform 120ms var(--ease-snappy);
+}
+.ojo-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background-color: #e9edf5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  transition:
+    transform 240ms var(--ease-spring),
+    width 140ms var(--ease-snappy),
+    background-color 200ms ease;
+}
+.ojo-switch:active:not(:disabled)::after {
+  width: 19px;
+}
+.ojo-switch[aria-checked="true"] {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+}
+.ojo-switch[data-tone="secondary"][aria-checked="true"] {
+  background-color: var(--color-secondary);
+  border-color: var(--color-secondary);
+}
+.ojo-switch[aria-checked="true"]::after {
+  transform: translateX(18px);
+  background-color: #ffffff;
+}
+.ojo-switch[aria-checked="true"]:active:not(:disabled)::after {
+  transform: translateX(15px);
+}
+
+/* uiverse-io/galaxy (MIT) — loaders/AHMED-MIT_quick-dragonfly-5.html 声波加载器 */
+@keyframes ojo-wave-bar {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+    opacity: 0.5;
+  }
+  45% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.ojo-wave-bar {
+  animation: ojo-wave-bar 0.95s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  transform-origin: bottom;
+}
+
+/* uiverse-io/galaxy (MIT) — Cards/1osm_light-chipmunk-10.html 骨架微光 */
+@keyframes ojo-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+.ojo-shimmer {
+  background-image: linear-gradient(
+    110deg,
+    transparent 30%,
+    var(--color-luster) 45%,
+    transparent 60%
+  );
+  background-size: 220% 100%;
+  animation: ojo-shimmer 1.8s infinite linear;
+}
+
+/* 页面 / 下拉 / 弹窗极简丝滑过渡（60fps transform + opacity） */
+@keyframes ojo-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.ojo-page-enter {
+  animation: ojo-page-enter 200ms var(--ease-spring) both;
+}
+
+@keyframes ojo-dropdown-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.ojo-dropdown-enter {
+  animation: ojo-dropdown-enter 160ms var(--ease-spring) both;
+}
+
+@keyframes ojo-modal-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.ojo-modal-enter {
+  animation: ojo-modal-enter 240ms var(--ease-spring) both;
+}
+
+@keyframes ojo-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.ojo-pop-in {
+  animation: ojo-pop-in 180ms var(--ease-spring) both;
+}
+
+@keyframes ojo-progress-sheen {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+.ojo-progress-sheen {
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  background-size: 200% 100%;
+  animation: ojo-progress-sheen 1.4s linear infinite;
+}
+
+.ojo-card-hover {
+  transition:
+    transform 200ms var(--ease-spring),
+    border-color 180ms ease,
+    box-shadow 200ms var(--ease-spring),
+    background-color 180ms ease;
+}
+.ojo-card-hover:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+}
+
+/* CSS Grid 平滑手风琴展开/收起（60fps） */
+.ojo-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 260ms var(--ease-spring),
+    opacity 200ms ease;
+}
+.ojo-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.ojo-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* 用户主动关闭动画效果（设置开关） */
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+:root[data-reduce-motion="true"] .ojo-wave-bar {
+  animation: none !important;
+  transform: scaleY(0.7);
+}
+:root[data-reduce-motion="true"] .ojo-btn-sheen::before {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .ojo-wave-bar {
+    animation: none !important;
+    transform: scaleY(0.7);
+  }
+  .ojo-btn-sheen::before {
+    display: none;
+  }
+}

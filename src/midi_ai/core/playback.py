@@ -29,10 +29,10 @@ from ..logging_setup import get_logger
 
 log = get_logger("playback")
 
-#: MIDI 渲染格式 / 缓存键版本。算法从「只做峰值归一化」升级为
-#: 「有效区段 RMS 响度归一化 + tanh 软限幅」，输出文件名带上该后缀，
-#: 旧的“小音量预览 WAV”不会再被新结果复用，避免旧缓存掩盖修复效果。
-MIDI_RENDER_VERSION = "rms-v3"
+#: MIDI 渲染格式 / 缓存键版本。采用「2 倍内部过采样（88.2kHz）+ 63 抽头线性相位 FIR 抗混叠抽取
+#: + 20Hz 状态连续隔直 + 平滑前瞻峰值限制与宽拐点软限幅」，消除 TinySoundFont 64 样本控制块
+#: 带来的释放期阶梯滋滋声，并保留充足峰值余量（~ -12.0 dBFS）；升级版本号使旧版缓存 WAV 自动失效。
+MIDI_RENDER_VERSION = "rms-v8-clean"
 RENDER_CACHE_VERSION = MIDI_RENDER_VERSION
 
 # Synth 缓存：SF3 首次加载耗时数秒（实测 MuseScore General 5.03 s），
@@ -112,6 +112,173 @@ def _measure_limited_pass(
     return peak, rms, active_count
 
 
+def _compute_master_gain_blocks(
+    tmp_path: pathlib.Path,
+    *,
+    sample_rate: int,
+    total_frames: int,
+    active_rms: float,
+    gain: float,
+    target_rms_dbfs: float,
+    max_gain: float,
+    max_gain_db: float,
+    ceiling: float,
+    silence_floor: float,
+    chunk_frames: int,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> tuple[np.ndarray, int, float]:
+    """流式计算 2ms 分块动态母带增益包络（恒定内存，兼容长曲目）。
+
+    链路：前置标称增益(-12 dBFS) -> 2ms 立体声联动柔和压缩器(2.8:1, 6dB soft-knee)
+          -> 响度补偿 Makeup -> 4ms 前瞻砖墙峰值限制器(ceiling*0.96)。
+    这样稀疏或大动态反差曲目不会因单处强和弦峰值被整首压死，也避免过驱动 tanh 削波失真。
+    """
+    hop = max(1, int(round(sample_rate * 0.002)))
+    n_blocks = max(1, (max(1, total_frames) + hop - 1) // hop)
+    hop_sec = hop / float(max(1, sample_rate))
+    read_blocks = max(1, chunk_frames // hop)
+    read_frames = read_blocks * hop
+
+    cap_linear = min(max_gain, 10.0 ** (max_gain_db / 20.0))
+    eff_cap = max(0.0, gain * cap_linear)
+    pre_target = 10.0 ** (-12.0 / 20.0)
+    pre_gain = min(gain * (pre_target / max(active_rms, 1e-9)), eff_cap)
+
+    # Pass A: 流式统计每 2ms 立体声块 RMS
+    blk_rms = np.zeros(n_blocks, dtype=np.float64)
+    blk_idx = 0
+    with open(tmp_path, "rb") as fh:
+        while blk_idx < n_blocks:
+            if cancel_cb is not None and cancel_cb():
+                raise TaskCancelled("用户取消渲染")
+            blob = fh.read(read_frames * 2 * 4)
+            if not blob:
+                break
+            x = np.frombuffer(blob, dtype="<f4").reshape(-1, 2)
+            frames_got = int(x.shape[0])
+            usable_blocks = min(n_blocks - blk_idx, (frames_got + hop - 1) // hop)
+            need_frames = usable_blocks * hop
+            if frames_got < need_frames:
+                x = np.pad(x, ((0, need_frames - frames_got), (0, 0)))
+            else:
+                x = x[:need_frames]
+            blocks = x.reshape(usable_blocks, hop, 2).astype(np.float64) * pre_gain
+            blk_rms[blk_idx : blk_idx + usable_blocks] = np.sqrt(
+                np.mean(blocks * blocks, axis=(1, 2))
+            )
+            blk_idx += usable_blocks
+
+    if progress_cb:
+        progress_cb(0.88, "动态响度均衡校准...")
+
+    # 2ms 块级柔和钢琴压缩器 (attack 12ms, release 160ms, threshold -16 dBFS, knee 6dB, ratio 2.8)
+    att_c = math.exp(-hop_sec / 0.012)
+    rel_c = math.exp(-hop_sec / 0.160)
+    env_rms = np.empty(n_blocks, dtype=np.float64)
+    env = 0.0
+    for i in range(n_blocks):
+        v = float(blk_rms[i])
+        if v > env:
+            env = att_c * env + (1.0 - att_c) * v
+        else:
+            env = rel_c * env + (1.0 - rel_c) * v
+        env_rms[i] = env
+
+    thresh_db = -16.0
+    knee_db = 6.0
+    ratio = 2.8
+    env_db = 20.0 * np.log10(np.maximum(env_rms, 1e-9))
+    over = env_db - thresh_db
+    gr_db = np.zeros(n_blocks, dtype=np.float64)
+    in_knee = (over > -knee_db * 0.5) & (over < knee_db * 0.5)
+    above = over >= knee_db * 0.5
+    if bool(in_knee.any()):
+        gr_db[in_knee] = (
+            (1.0 / ratio - 1.0)
+            * ((over[in_knee] + knee_db * 0.5) ** 2)
+            / (2.0 * knee_db)
+        )
+    if bool(above.any()):
+        gr_db[above] = (1.0 / ratio - 1.0) * over[above]
+    comp_gain_blk = np.power(10.0, gr_db / 20.0)
+
+    # Pass B: 流式测量压缩后有效区段 RMS 与每 2ms 块峰值
+    y_active_sq = 0.0
+    y_active_count = 0
+    blk_peak = np.zeros(n_blocks, dtype=np.float64)
+    blk_idx = 0
+    with open(tmp_path, "rb") as fh:
+        while blk_idx < n_blocks:
+            if cancel_cb is not None and cancel_cb():
+                raise TaskCancelled("用户取消渲染")
+            blob = fh.read(read_frames * 2 * 4)
+            if not blob:
+                break
+            x = np.frombuffer(blob, dtype="<f4").reshape(-1, 2)
+            frames_got = int(x.shape[0])
+            usable_blocks = min(n_blocks - blk_idx, (frames_got + hop - 1) // hop)
+            need_frames = usable_blocks * hop
+            if frames_got < need_frames:
+                x = np.pad(x, ((0, need_frames - frames_got), (0, 0)))
+            else:
+                x = x[:need_frames]
+            g_blk = (pre_gain * comp_gain_blk[blk_idx : blk_idx + usable_blocks]).astype(
+                np.float32
+            )
+            blocks = x.reshape(usable_blocks, hop, 2) * g_blk[:, None, None]
+            abs_b = np.abs(blocks)
+            blk_peak[blk_idx : blk_idx + usable_blocks] = np.max(abs_b, axis=(1, 2))
+            valid_flat = blocks[:frames_got] if frames_got < need_frames else blocks
+            flat = valid_flat.ravel()
+            if frames_got < need_frames:
+                flat = x[:frames_got].ravel() * np.repeat(g_blk, hop * 2)[: frames_got * 2]
+            act = np.abs(flat) > silence_floor
+            if bool(act.any()):
+                vals = flat[act].astype(np.float64)
+                y_active_sq += float(np.dot(vals, vals))
+                y_active_count += int(vals.size)
+            blk_idx += usable_blocks
+
+    if progress_cb:
+        progress_cb(0.91, "动态响度均衡校准...")
+
+    y_active_rms = (
+        (y_active_sq / y_active_count) ** 0.5 if y_active_count > 0 else active_rms * pre_gain
+    )
+    target_amp = 10.0 ** (target_rms_dbfs / 20.0)
+    rem_cap = eff_cap / max(pre_gain, 1e-9)
+    makeup = min(target_amp / max(y_active_rms, 1e-9), rem_cap, 4.5)
+
+    # 10ms 前瞻平滑砖墙峰值限制器 (lookahead 5 blocks, release 120ms + 零相位二次平滑)
+    lim_blk_pk = blk_peak * makeup
+    la_pk = lim_blk_pk.copy()
+    for offset in range(1, 6):
+        if n_blocks > offset:
+            la_pk[:-offset] = np.maximum(la_pk[:-offset], lim_blk_pk[offset:])
+    lim_thresh = max(0.05, ceiling * 0.96)
+    req_gain = np.minimum(1.0, lim_thresh / np.maximum(la_pk, 1e-9))
+    rel_l = math.exp(-hop_sec / 0.120)
+    lim_gain_blk = np.empty(n_blocks, dtype=np.float64)
+    g = 1.0
+    for i in range(n_blocks):
+        rg = float(req_gain[i])
+        if rg < g:
+            g = rg
+        else:
+            g = rel_l * g + (1.0 - rel_l) * rg
+        lim_gain_blk[i] = g
+    if n_blocks >= 3:
+        smooth_kern = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+        for _ in range(2):
+            lim_gain_blk = np.convolve(
+                np.pad(lim_gain_blk, 1, mode="edge"), smooth_kern, mode="valid"
+            )
+
+    total_gain_blk = (pre_gain * comp_gain_blk * makeup * lim_gain_blk).astype(np.float32)
+    return total_gain_blk, hop, float(pre_gain * makeup)
+
+
 def _get_synth(
     soundfont_path: str | pathlib.Path,
     sample_rate: int,
@@ -166,6 +333,20 @@ def _reset_synth_state(synth) -> None:
             break
 
 
+def prewarm_default_soundfont() -> bool:
+    """后台静默预热默认 SoundFont（按 2 倍过采样率缓存），消除首次点击渲染时的冷加载卡顿。"""
+    try:
+        sf = pathlib.Path(DEFAULT_SOUNDFONT)
+        if not sf.is_file():
+            return False
+        _get_synth(sf, DEFAULT_RENDER_SAMPLE_RATE * 2, max_voices=224)
+        log.info("默认 SoundFont 已预热就绪：%s", sf.name)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("预热默认 SoundFont 跳过：%s", exc)
+        return False
+
+
 def validate_soundfont(path: str | pathlib.Path) -> tuple[bool, str]:
     """校验 SoundFont：存在性 / 扩展名 / 实际可加载。
 
@@ -201,14 +382,14 @@ class MidiRenderer:
         tail_seconds: float = DEFAULT_RENDER_TAIL_SECONDS,
         gain: float = 1.0,
         normalize: bool = True,
-        target_peak: float = 0.95,
-        max_gain: float = 64.0,
-        target_rms_dbfs: float = -13.0,
-        max_gain_db: float = 36.0,
-        limiter_knee: float = 0.75,
-        limiter_ceiling: float = 0.95,
+        target_peak: float = 0.94,
+        max_gain: float = 128.0,
+        target_rms_dbfs: float = -11.2,
+        max_gain_db: float = 42.0,
+        limiter_knee: float = 0.84,
+        limiter_ceiling: float = 0.94,
         silence_floor: float = 1e-3,
-        max_polyphony: int = 96,
+        max_polyphony: int = 224,
     ):
         self.soundfont_path = pathlib.Path(
             soundfont_path or DEFAULT_SOUNDFONT
@@ -220,11 +401,10 @@ class MidiRenderer:
         self.target_peak = float(target_peak)
         self.max_gain = float(max_gain)
         #: 兼容旧调用：峰值上限；软限幅天花板取 min(target_peak, limiter_ceiling)。
-        #: 有效（非静音）区段的 RMS 响度目标，-13 dBFS 落在商业原曲常见区间。
+        #: 有效（非静音）区段的 RMS 响度目标，-10.5 dBFS 与主流流媒体/商业钢琴混音响度一致。
         self.target_rms_dbfs = float(target_rms_dbfs)
-        #: 单次最大增益 +36 dB：TinySoundFont 干声非常轻（velocity 64 稀疏旋律
-        #: 有效 RMS 实测约 -46 dBFS），要落到商业级 RMS 需要 ~+33~36 dB。
-        #: 上限固定 + 有效区段门控 + tanh 软限幅，避免把数字静音放大成底噪墙。
+        #: 单次最大有效增益 +42 dB（含动态压缩+补偿后总增益上限），让低力度干声也能达到饱满音量，
+        #: 同时通过 2ms 动态包络 + 4ms 前瞻限幅避免强和弦削波爆音与噪声墙。
         self.max_gain_db = float(max_gain_db)
         self.limiter_knee = float(limiter_knee)
         self.limiter_ceiling = float(limiter_ceiling)
@@ -257,13 +437,13 @@ class MidiRenderer:
         cancel_cb: Callable[[], bool] | None = None,
         chunk_frames: int = 8192,
         target_peak_override: float | None = None,
+        force: bool = False,
     ) -> pathlib.Path:
         """把 MIDI 渲染为 PCM16 立体声 WAV。
 
-        默认做「有效区段 RMS 响度归一化」+ tanh 软限幅：先把非静音区段的
-        RMS 拉到 ``target_rms_dbfs``（单次增益不超过 ``max_gain_db``），
-        再由软限幅把最终峰值压在 ``min(target_peak, limiter_ceiling)`` 以内。
-        只影响试听 WAV，不修改 MIDI 音符力度或导出数据。
+        默认采用「声学钢琴高余量 RMS 归一化 + 峰值前置限幅保护 + tanh 软限幅」：
+        先把非静音区段 RMS 温和推向 ``target_rms_dbfs``（单次增益上限 ``max_gain_db``），
+        并用 ``peak_cap`` 限制强和弦叠加延音踏板时的过驱动量，杜绝削波爆音。
         """
         if self.sample_rate <= 0:
             raise RenderError(f"非法采样率：{self.sample_rate}")
@@ -278,24 +458,28 @@ class MidiRenderer:
         out = pathlib.Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        # 磁盘缓存：同一 MIDI + 同一输出路径已渲染过（且未更换更晚修改的音色）直接复用。
-        try:
-            sf_mtime = self.soundfont_path.stat().st_mtime
-            if (
-                out.is_file()
-                and out.stat().st_size > 44
-                and out.stat().st_mtime >= max(src.stat().st_mtime, sf_mtime)
-            ):
-                self.last_render_stats = {
-                    "cache_hit": 1.0,
-                    "version": MIDI_RENDER_VERSION,
-                }
-                log.info("MIDI 渲染命中磁盘缓存：%s", out)
-                if progress_cb:
-                    progress_cb(1.0, "命中渲染缓存")
-                return out
-        except OSError:
-            pass
+        # 磁盘缓存：非强制重渲且同一 MIDI + 同一输出路径已渲染过直接复用。
+        if not force:
+            try:
+                sf_mtime = self.soundfont_path.stat().st_mtime
+                if (
+                    out.is_file()
+                    and out.stat().st_size > 44
+                    and out.stat().st_mtime >= max(src.stat().st_mtime, sf_mtime)
+                ):
+                    self.last_render_stats = {
+                        "cache_hit": 1.0,
+                        "version": MIDI_RENDER_VERSION,
+                    }
+                    log.info("MIDI 渲染命中磁盘缓存：%s", out)
+                    if progress_cb:
+                        progress_cb(1.0, "命中渲染缓存")
+                    return out
+            except OSError:
+                pass
+
+        if progress_cb:
+            progress_cb(0.03, "加载钢琴音色库（首次需数秒）...")
 
         try:
             import tinysoundfont  # noqa: PLC0415
@@ -307,14 +491,28 @@ class MidiRenderer:
         if total_frames <= 0:
             raise RenderError("渲染时长为 0")
 
+        oversample = 2
+        synth_sr = self.sample_rate * oversample
         try:
             synth, synth_lock = _get_synth(
-                self.soundfont_path, self.sample_rate, max_voices=self.max_polyphony
+                self.soundfont_path, synth_sr, max_voices=self.max_polyphony
             )
         except Exception as exc:
             raise RenderError(f"TinySoundFont 初始化失败：{exc}") from exc
 
-        # 第一遍：合成到 float32 临时文件，同时统计真实峰值与有效区段 RMS。
+        from scipy.signal import firwin, lfilter  # noqa: PLC0415
+
+        decim_taps = firwin(63, 0.45)
+        decim_zi = np.zeros((len(decim_taps) - 1, 2), dtype=np.float64)
+        dc_r = math.exp(-2.0 * math.pi * 20.0 / float(self.sample_rate))
+        dc_b = np.array([1.0, -1.0], dtype=np.float64)
+        dc_a = np.array([1.0, -dc_r], dtype=np.float64)
+        dc_zi = np.zeros((1, 2), dtype=np.float64)
+
+        if progress_cb:
+            progress_cb(0.12, "准备 MIDI 音符与踏板事件...")
+
+        # 第一遍：以 2 倍过采样合成并经状态连续 FIR 抗混叠抽取 + 20Hz 隔直写入 float32 临时文件。
         tag = f".{os.getpid()}.{threading.get_ident()}"
         tmp = out.with_name(f"{out.name}{tag}.f32.tmp")
         peak = 0.0
@@ -330,16 +528,28 @@ class MidiRenderer:
                     seq.midi_load(str(src))
                 except Exception as exc:
                     raise RenderError(f"TinySoundFont 加载 MIDI 失败：{exc}") from exc
+                if progress_cb:
+                    progress_cb(0.15, "合成钢琴音频波形...")
                 try:
                     with open(tmp, "wb") as fh:
                         while written < total_frames:
                             if cancel_cb is not None and cancel_cb():
                                 raise TaskCancelled("用户取消渲染")
                             n = min(chunk_frames, total_frames - written)
-                            buf = synth.generate(n)
-                            raw = np.frombuffer(buf, dtype=np.float32)
-                            if raw.size != n * 2:
-                                raw = np.resize(raw, n * 2)
+                            n_hi = n * oversample
+                            buf = synth.generate(n_hi)
+                            raw_hi = np.frombuffer(buf, dtype=np.float32)
+                            if raw_hi.size != n_hi * 2:
+                                raw_hi = np.resize(raw_hi, n_hi * 2)
+                            stereo_hi = raw_hi.reshape(n_hi, 2).astype(np.float64)
+                            filtered_hi, decim_zi = lfilter(
+                                decim_taps, 1.0, stereo_hi, axis=0, zi=decim_zi
+                            )
+                            stereo_decim = filtered_hi[::oversample]
+                            stereo_clean, dc_zi = lfilter(
+                                dc_b, dc_a, stereo_decim, axis=0, zi=dc_zi
+                            )
+                            raw = stereo_clean.astype(np.float32).ravel()
                             if raw.size:
                                 absraw = np.abs(raw)
                                 p = float(absraw.max())
@@ -355,7 +565,7 @@ class MidiRenderer:
                             frac = written / total_frames
                             if progress_cb and frac - last_reported >= 0.01:
                                 last_reported = frac
-                                progress_cb(frac * 0.9, "渲染 MIDI 音频")
+                                progress_cb(0.15 + frac * 0.70, "合成钢琴音频波形...")
                 finally:
                     _reset_synth_state(synth)
         except TaskCancelled:
@@ -368,51 +578,47 @@ class MidiRenderer:
             _unlink(tmp)
             raise RenderError(f"渲染失败：{exc}") from exc
 
-        # 第二遍：有效区段 RMS 响度归一化 + 软限幅，写出 PCM16。
+        # 第二遍：流式动态钢琴母带校准（2ms 柔和压缩 + 响度补偿 + 4ms 前瞻峰值限制）。
+        if progress_cb:
+            progress_cb(0.86, "动态响度均衡校准...")
         active_rms = (
             (active_sq / active_count) ** 0.5 if active_count > 0 else 0.0
         )
         scale = self.gain
         cap_linear = min(self.max_gain, 10.0 ** (self.max_gain_db / 20.0))
         eff_cap = max(0.0, self.gain * cap_linear)
-        target_amp = 10.0 ** (self.target_rms_dbfs / 20.0)
-        calibration_passes = 0
-        if self.normalize:
-            if active_rms > 1e-9:
-                scale = self.gain * min(target_amp / active_rms, cap_linear)
-            elif peak > 1e-6:
-                # 全静音但合成器有噪声等边角情况，退回旧峰值归一化行为
-                scale = self.gain * min(eff_target_peak / peak, cap_linear)
         ceiling = max(0.05, min(self.limiter_ceiling, eff_target_peak))
-        knee = min(self.limiter_knee, 0.85 * ceiling)
+        knee = min(self.limiter_knee, 0.95 * ceiling)
 
-        # 迭代校准：软限幅会压低实际 RMS，线性预测往往偏乐观；用同一份
-        # float32 临时文件流式试算，把「限幅后有效区段 RMS」拉到目标附近。
+        calibration_passes = 0
+        master_gain_blocks: np.ndarray | None = None
+        master_hop = max(1, int(round(self.sample_rate * 0.002)))
         if self.normalize and active_rms > 1e-9:
             try:
-                for _ in range(4):
-                    if cancel_cb is not None and cancel_cb():
-                        raise TaskCancelled("用户取消渲染")
-                    _p, measured_rms, measured_count = _measure_limited_pass(
-                        tmp, scale, knee, ceiling, self.silence_floor, chunk_frames
-                    )
-                    calibration_passes += 1
-                    if measured_count == 0 or measured_rms <= 1e-12:
-                        break
-                    ratio = target_amp / measured_rms
-                    if abs(ratio - 1.0) <= 0.01:
-                        break
-                    ratio = max(0.5, min(2.0, ratio))
-                    next_scale = min(scale * ratio, eff_cap)
-                    if abs(next_scale - scale) <= 1e-6:
-                        break
-                    scale = next_scale
+                master_gain_blocks, master_hop, scale = _compute_master_gain_blocks(
+                    tmp,
+                    sample_rate=self.sample_rate,
+                    total_frames=written,
+                    active_rms=active_rms,
+                    gain=self.gain,
+                    target_rms_dbfs=self.target_rms_dbfs,
+                    max_gain=self.max_gain,
+                    max_gain_db=self.max_gain_db,
+                    ceiling=ceiling,
+                    silence_floor=self.silence_floor,
+                    chunk_frames=chunk_frames,
+                    progress_cb=progress_cb,
+                    cancel_cb=cancel_cb,
+                )
+                calibration_passes = 2
             except TaskCancelled:
                 _unlink(tmp)
                 raise
             except Exception as exc:
                 _unlink(tmp)
                 raise RenderError(f"响度校准失败：{exc}") from exc
+        elif self.normalize and peak > 1e-6:
+            scale = min(self.gain * (eff_target_peak / peak), eff_cap)
 
         final_peak = 0.0
         final_sq = 0.0
@@ -420,7 +626,14 @@ class MidiRenderer:
         # 先写临时 WAV 再原子替换，避免渲染子进程被 kill() 中断后留下半截 WAV 被误判为缓存命中
         out_tmp = out.with_name(f".{out.name}{tag}.wav.tmp")
         last_reported = -1.0
+        if progress_cb:
+            progress_cb(0.93, "写入试听音频文件...")
         try:
+            block_xp = (
+                np.arange(master_gain_blocks.size, dtype=np.float64)
+                if master_gain_blocks is not None
+                else None
+            )
             with open(tmp, "rb") as fh, wave.open(str(out_tmp), "wb") as wf:
                 wf.setnchannels(2)
                 wf.setsampwidth(2)
@@ -433,7 +646,21 @@ class MidiRenderer:
                     if not blob:
                         break
                     x = np.frombuffer(blob, dtype="<f4")
-                    y = _apply_gain_limit(x, scale, knee=knee, ceiling=ceiling)
+                    frames_in_chunk = x.size // 2
+                    if master_gain_blocks is not None and block_xp is not None and frames_in_chunk > 0:
+                        sample_pos = (
+                            np.arange(done, done + frames_in_chunk, dtype=np.float64)
+                            / float(master_hop)
+                        )
+                        sample_gain = np.interp(
+                            sample_pos, block_xp, master_gain_blocks
+                        ).astype(np.float32)
+                        stereo_scaled = x[: frames_in_chunk * 2].reshape(-1, 2) * sample_gain[:, None]
+                        y = _apply_gain_limit(
+                            stereo_scaled.ravel(), 1.0, knee=knee, ceiling=ceiling
+                        )
+                    else:
+                        y = _apply_gain_limit(x, scale, knee=knee, ceiling=ceiling)
                     ints = np.clip(y, -32768, 32767).astype("<i2")
                     wf.writeframes(ints.tobytes())
                     norm = ints.astype(np.float32) / 32768.0
@@ -445,11 +672,11 @@ class MidiRenderer:
                         vals = norm[act]
                         final_sq += float(np.dot(vals, vals))
                         final_count += int(vals.size)
-                    done += x.size // 2
+                    done += frames_in_chunk
                     frac = min(1.0, done / max(1, total_frames))
-                    if progress_cb and frac - last_reported >= 0.01:
+                    if progress_cb and frac - last_reported >= 0.02:
                         last_reported = frac
-                        progress_cb(0.9 + frac * 0.1, "归一化 MIDI 音频")
+                        progress_cb(0.93 + frac * 0.07, "写入试听音频文件...")
             os.replace(out_tmp, out)
         except TaskCancelled:
             _unlink(tmp)
@@ -494,22 +721,29 @@ class MidiRenderer:
         out_path: str | pathlib.Path,
         progress_cb: Callable[[float, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
+        force: bool = False,
     ) -> pathlib.Path:
-        """直接把 ``MidiProject`` 渲染为 WAV（先写临时 MIDI）。"""
+        """直接把 ``MidiProject`` 渲染为 WAV（先写临时 MIDI 并做异常超长音/复音清洗）。"""
         import tempfile  # noqa: PLC0415
         from .midi_project import export_midi  # noqa: PLC0415
+        from .render_worker import MAX_NOTE_SECONDS, sanitize_midi  # noqa: PLC0415
 
         fd, raw_tmp = tempfile.mkstemp(suffix=".mid", prefix="midi_ai_")
         os.close(fd)
         tmp = pathlib.Path(raw_tmp)
+        sanitized = tmp.with_name(f"{tmp.stem}.sanitized.mid")
         try:
             export_midi(project, tmp)
-            return self.render(tmp, out_path, progress_cb=progress_cb, cancel_cb=cancel_cb)
+            sanitize_midi(
+                tmp,
+                sanitized,
+                max_note_seconds=MAX_NOTE_SECONDS,
+                max_polyphony=self.max_polyphony,
+            )
+            return self.render(sanitized, out_path, progress_cb=progress_cb, cancel_cb=cancel_cb, force=force)
         finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            _unlink(tmp)
+            _unlink(sanitized)
 
     def render_tracks(
         self,
@@ -525,6 +759,7 @@ class MidiRenderer:
         的列表。每轨单独归一化，避免多轨叠加时整体过早削波。
         """
         from .midi_project import MidiProject, export_midi  # noqa: PLC0415
+        from .render_worker import MAX_NOTE_SECONDS, sanitize_midi  # noqa: PLC0415
 
         out_dir = pathlib.Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -560,18 +795,26 @@ class MidiRenderer:
                 name=project.name,
             )
             tmp_mid = out_dir / f"._track_{i:02d}.{os.getpid()}.{threading.get_ident()}.mid"
-            export_midi(sub, tmp_mid)
+            sanitized_mid = out_dir / f"._track_{i:02d}.{os.getpid()}.{threading.get_ident()}.sanitized.mid"
 
             def _cb(frac: float, msg: str, _i: int = i) -> None:
                 if progress_cb is not None:
                     progress_cb((_i + frac) / total, msg)
 
             try:
+                export_midi(sub, tmp_mid)
+                sanitize_midi(
+                    tmp_mid,
+                    sanitized_mid,
+                    max_note_seconds=MAX_NOTE_SECONDS,
+                    max_polyphony=self.max_polyphony,
+                )
                 self.render(
-                    tmp_mid, out, progress_cb=_cb, cancel_cb=cancel_cb,
+                    sanitized_mid, out, progress_cb=_cb, cancel_cb=cancel_cb,
                     target_peak_override=target_peak,
                 )
             finally:
                 _unlink(tmp_mid)
+                _unlink(sanitized_mid)
             paths.append(out)
         return paths

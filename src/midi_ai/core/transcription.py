@@ -25,10 +25,15 @@ from ..exceptions import ModelLoadError, TaskCancelled, TranscriptionError
 from ..logging_setup import get_logger
 from .aria_amt import SAMPLE_RATE as ARIA_SAMPLE_RATE
 from .aria_amt import transcribe_waveform
-from .audio import decode_float, decode_wav, is_pcm16_wav
+from .audio import decode_float
 from .gpu import empty_cache, is_oom_error, resolve_device
 from .midi_project import MidiProject
 from .model_manager import ModelManager, default_model_manager
+from .piano_engines import (
+    ByteDanceHrTranscriber,
+    EnsembleProTranscriber,
+    MuScriptorTranscriber,
+)
 
 log = get_logger("transcription")
 
@@ -60,74 +65,36 @@ def _describe_read_failure(
 
 
 def read_audio_for_transkun(src: pathlib.Path) -> tuple[int, np.ndarray]:
-    """读音频并返回 ``(sample_rate, (samples, channels) float32)``。
+    """直接以项目内置解码管线读取原生 float32 双声道音频，返回 ``(sample_rate, (samples, 2) float32)``。
 
-    **为什么不能直接把任意文件丢给 ``transkun.transcribe.readAudio``**：
-
-    ``readAudio`` 内部是 ``pydub.AudioSegment.from_file``。pydub 对 wav
-    先试 ``_from_safe_wav``（纯 Python 解析，无外部依赖），失败后回落到
-    ffmpeg/ffprobe 分支：
-
-    - 非 wav（mp3/flac/...）：**必然**走 ffmpeg 分支，调用 ``ffprobe``。
-      打包态不随包分发 ffmpeg，``which("ffprobe")`` 找不到 →
-      ``subprocess.Popen`` → ``FileNotFoundError: [WinError 2]``。
-      这正是 ``TranscriptionError: Transkun 读取音频失败：[WinError 2]``
-      的直接来源。
-    - 32-bit float WAV：``_from_safe_wav`` 解析失败 → 回落 ffmpeg →
-      ffprobe 报 ``bits_per_sample=32`` → 转成 ``pcm_s32le`` →
-      ``readAudio`` 再除以 ``2**15`` → 数值被放大约 ``2**16`` 倍。
-      开发态 PATH 里有 ffmpeg 时不报错，产出的是**垃圾音频**（静默错误）。
-
-    因此这里统一用项目内 ffmpeg（``FFMPEG`` 绝对路径，不依赖 PATH）
-    把输入解码成 **PCM16 WAV**，让 pydub 走 ``_from_safe_wav``：
-    不依赖外部程序，数值语义与 transkun 的 ``/2**15`` 完全一致。
+    v1.0.0 彻底移除「先转 PCM16 临时 WAV 再经 pydub 读取」的旧链路，
+    消除 16-bit 量化损失并直喂高动态 float32 PCM（归一化幅度 [-1.0, 1.0]）。
     """
-    from transkun.transcribe import readAudio  # noqa: PLC0415
-
-    tmp_dir: pathlib.Path | None = None
+    method = "decode_float(原生 float32 双声道)"
     read_path = src
-    method = "readAudio(PCM16 WAV 直读)"
     try:
-        if not is_pcm16_wav(src):
-            tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="transkun_pcm16_"))
-            pcm = tmp_dir / "input.wav"
-            method = "readAudio(项目 ffmpeg 解码 PCM16 临时文件)"
-            log.info(
-                "[transkun] 输入不是 PCM16 WAV，先解码：src=%s exists=%s size=%s",
-                src, src.exists(), _file_size(src),
-            )
-            decode_wav(src, out_path=pcm)
-            read_path = pcm
-
         log.info(
-            "[transkun] 音频读取：source=%s exists=%s size=%s "
-            "read_path=%s read_exists=%s read_size=%s method=%s",
+            "[transkun] 原生 float32 音频读取：source=%s exists=%s size=%s",
             src, src.exists(), _file_size(src),
-            read_path, read_path.exists(), _file_size(read_path), method,
         )
-        fs, audio = readAudio(str(read_path), normalize=True)
-        arr = np.asarray(audio)
+        data, sr = decode_float(src, sample_rate=None, channels=2)
+        arr = np.ascontiguousarray(data.T, dtype=np.float32)
         log.info(
-            "[transkun] 音频读取成功：fs=%s shape=%s dtype=%s min=%.6f max=%.6f",
-            fs, arr.shape, arr.dtype,
+            "[transkun] float32 读取成功：fs=%s shape=%s dtype=%s min=%.6f max=%.6f",
+            sr, arr.shape, arr.dtype,
             float(arr.min()) if arr.size else 0.0,
             float(arr.max()) if arr.size else 0.0,
         )
-        return int(fs), arr
+        return int(sr), arr
     except Exception as exc:
         log.error(
-            "[transkun] 音频读取失败：source=%s exists=%s size=%s "
-            "read_path=%s read_exists=%s read_size=%s method=%s",
-            src, src.exists(), _file_size(src),
-            read_path, read_path.exists(), _file_size(read_path), method,
+            "[transkun] 音频读取失败：source=%s exists=%s size=%s method=%s",
+            src, src.exists(), _file_size(src), method,
             exc_info=True,
         )
         raise TranscriptionError(
             _describe_read_failure(src, read_path, method, exc)
         ) from exc
-    finally:
-        if tmp_dir is not None:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @dataclass
@@ -137,11 +104,10 @@ class TranscribeParams:
     segment_hop: float = 8.0
     discard_second_half: bool = False
     merge_incomplete: bool = True
-    # Basic Pitch
+    muscriptor_instruments: tuple[str, ...] = ("acoustic_piano",)
+    # Basic Pitch (兼容旧参数字段)
     onset_threshold: float = 0.5
     frame_threshold: float = 0.3
-    # Basic Pitch：127.7ms 会丢掉大量快速音符。实测 106s 钢琴曲
-    # 60ms 比 127.7ms 多识别 73 个音符，且不产生 <50ms 的碎音。
     minimum_note_length: float = 60.0
     melodia_trick: bool = True
     midi_tempo: float = 120.0
@@ -219,13 +185,22 @@ class TranskunTranscriber(Transcriber):
             raise TranscriptionError(f"Transkun 依赖导入失败：{exc}") from exc
 
         if progress_cb:
-            progress_cb(0.03, "读取音频")
-        # 统一走 PCM16 读取：避免 pydub 回落 ffmpeg/ffprobe（打包态 WinError 2）
+            progress_cb(0.03, "读取 float32 高动态音频")
         fs, audio = read_audio_for_transkun(src)
         if audio is None or np.asarray(audio).size == 0 or fs <= 0:
             raise TranscriptionError(f"音频内容为空或采样率无效：{src.name}")
         if float(params.segment_hop) <= 0.0:
             raise TranscriptionError(f"非法分段步长：{params.segment_hop}")
+
+        eff_hop = float(params.segment_hop)
+        if not params.discard_second_half and eff_hop < float(params.segment_size) * 0.45:
+            safe_hop = float(params.segment_size) * 0.5
+            log.info(
+                "Transkun 分段步长 %.1fs < 45%% 窗长（会触发上游重叠拼接碎音），自动恢复原生步长 %.1fs",
+                eff_hop,
+                safe_hop,
+            )
+            eff_hop = safe_hop
 
         if fs != model.fs:
             try:
@@ -238,9 +213,9 @@ class TranskunTranscriber(Transcriber):
             x_dev = torch.from_numpy(audio).to(run_device)
             hop = int(run_model.hopSize)
             fs_model = int(run_model.fs)
-            step = int(math.ceil(params.segment_hop * fs_model / hop)) * hop
+            step = int(math.ceil(eff_hop * fs_model / hop)) * hop
             segment_size = int(math.ceil(params.segment_size * fs_model))
-            pad_begin = max(0.0, params.segment_size - params.segment_hop)
+            pad_begin = max(0.0, params.segment_size - eff_hop)
             arr = np.asarray(audio)
             n_samples = int(arr.shape[-2]) if arr.ndim >= 2 else int(arr.shape[-1])
             padded_len = n_samples + 2 * int(math.ceil(pad_begin * fs_model))
@@ -268,7 +243,7 @@ class TranskunTranscriber(Transcriber):
                     progress_cb(0.05, "开始转写")
                 return run_model.transcribe(
                     x_dev,
-                    stepInSecond=params.segment_hop,
+                    stepInSecond=eff_hop,
                     segmentSizeInSecond=params.segment_size,
                     discardSecondHalf=params.discard_second_half,
                     mergeIncompleteEvent=params.merge_incomplete,
@@ -461,8 +436,11 @@ class AriaAmtTranscriber(Transcriber):
 
 
 _TRANSCRIBERS: dict[str, type[Transcriber]] = {
+    EnsembleProTranscriber.key: EnsembleProTranscriber,
     TranskunTranscriber.key: TranskunTranscriber,
     AriaAmtTranscriber.key: AriaAmtTranscriber,
+    ByteDanceHrTranscriber.key: ByteDanceHrTranscriber,
+    MuScriptorTranscriber.key: MuScriptorTranscriber,
 }
 
 

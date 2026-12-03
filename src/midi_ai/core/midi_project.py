@@ -51,10 +51,24 @@ class MidiNote:
         return self.end - self.start
 
 
+@dataclass(slots=True)
+class MidiControlChange:
+    time: float
+    number: int
+    value: int
+
+    def __post_init__(self) -> None:
+        t = float(self.time)
+        self.time = max(0.0, t) if math.isfinite(t) else 0.0
+        self.number = int(max(0, min(127, self.number)))
+        self.value = int(max(0, min(127, self.value)))
+
+
 @dataclass
 class MidiTrack:
     name: str
     notes: list[MidiNote] = field(default_factory=list)
+    control_changes: list[MidiControlChange] = field(default_factory=list)
     program: int = 0
     is_drum: bool = False
     source: str = ""
@@ -62,9 +76,9 @@ class MidiTrack:
 
     @property
     def duration(self) -> float:
-        if not self.notes:
-            return 0.0
-        return max(n.end for n in self.notes)
+        note_end = max((n.end for n in self.notes), default=0.0)
+        cc_end = max((c.time for c in self.control_changes), default=0.0)
+        return max(note_end, cc_end)
 
     @property
     def pitch_range(self) -> tuple[int, int] | None:
@@ -76,8 +90,12 @@ class MidiTrack:
     def add(self, note: MidiNote) -> None:
         self.notes.append(note)
 
+    def add_cc(self, cc: MidiControlChange) -> None:
+        self.control_changes.append(cc)
+
     def sort(self) -> None:
         self.notes.sort(key=lambda n: (n.start, n.pitch))
+        self.control_changes.sort(key=lambda c: (c.time, c.number))
 
 
 @dataclass
@@ -130,6 +148,8 @@ class MidiProject:
             for n in inst.notes:
                 tr.add(MidiNote(start=float(n.start), end=float(n.end),
                                 pitch=int(n.pitch), velocity=int(n.velocity)))
+            for cc in getattr(inst, "control_changes", []) or []:
+                tr.add_cc(MidiControlChange(time=float(cc.time), number=int(cc.number), value=int(cc.value)))
             tr.sort()
             tracks.append(tr)
         if not tracks:
@@ -162,6 +182,14 @@ class MidiProject:
                         end=max(float(n.start), float(n.end)),
                         pitch=max(0, min(127, int(n.pitch))),
                         velocity=max(1, min(127, int(n.velocity))),
+                    )
+                )
+            for cc in tr.control_changes:
+                inst.control_changes.append(
+                    pretty_midi.ControlChange(
+                        number=max(0, min(127, int(cc.number))),
+                        value=max(0, min(127, int(cc.value))),
+                        time=max(0.0, float(cc.time)),
                     )
                 )
             pm.instruments.append(inst)
@@ -231,6 +259,7 @@ class MidiProject:
             abs_tick = 0
             active: dict[tuple[int, int], tuple[int, int]] = {}  # (ch, pitch) -> (start_tick, velocity)
             buckets: dict[bool, list[MidiNote]] = {False: [], True: []}
+            cc_buckets: dict[bool, list[MidiControlChange]] = {False: [], True: []}
 
             for msg in track:
                 abs_tick += int(msg.time)
@@ -239,6 +268,15 @@ class MidiProject:
                 elif msg.type == "program_change":
                     is_d = int(getattr(msg, "channel", 0)) == 9
                     prog_by_drum[is_d] = max(0, min(127, int(msg.program)))
+                elif msg.type == "control_change":
+                    ch = int(getattr(msg, "channel", 0))
+                    cc_buckets[ch == 9].append(
+                        MidiControlChange(
+                            time=_tick_to_sec(abs_tick),
+                            number=int(msg.control),
+                            value=int(msg.value),
+                        )
+                    )
                 elif msg.type == "note_on" and msg.velocity > 0:
                     ch = int(msg.channel)
                     key = (ch, int(msg.note))
@@ -271,12 +309,14 @@ class MidiProject:
 
             for is_d in (False, True):
                 notes = buckets[is_d]
-                if not notes:
+                ccs = cc_buckets[is_d]
+                if not notes and not ccs:
                     continue
                 default_name = f"Drums {idx + 1}" if is_d else f"Track {len(proj.tracks) + 1}"
                 tr = MidiTrack(
                     name=track_name or default_name,
                     notes=notes,
+                    control_changes=ccs,
                     program=0 if is_d else prog_by_drum[False],
                     is_drum=is_d,
                 )
@@ -291,10 +331,13 @@ class MidiProject:
         return export_midi(self, path)
 
     def merge_all(self, name: str = "合并") -> MidiTrack:
-        """把所有音轨合并成一条（P1 多轨合并导出的基础）。"""
+        """把所有音轨合并成一条（保留全部音符与 CC64/CC66/CC67 踏板控制事件）。"""
         merged = MidiTrack(name=name, program=0, source="merged")
         for tr in self.tracks:
             merged.notes.extend(MidiNote(n.start, n.end, n.pitch, n.velocity) for n in tr.notes)
+            merged.control_changes.extend(
+                MidiControlChange(c.time, c.number, c.value) for c in tr.control_changes
+            )
         merged.sort()
         return merged
 
@@ -371,21 +414,30 @@ def export_midi(project: MidiProject, path: str | pathlib.Path) -> pathlib.Path:
                         en = st + 1
                         if idx_i + 1 < len(items) and items[idx_i + 1][0] == st:
                             continue
-                    # 同 tick 时 note_off 优先（priority 0）
-                    events.append((st, 1, "on", pitch, vel))
+                    # 同 tick 时优先级：note_off(0) < control_change(1) < note_on(2)
+                    events.append((st, 2, "on", pitch, vel))
                     events.append((en, 0, "off", pitch, 0))
+            for cc in tr.control_changes:
+                cc_tick = max(0, int(round(mido.second2tick(max(0.0, cc.time), tpb, tempo))))
+                cc_num = max(0, min(127, int(cc.number)))
+                cc_val = max(0, min(127, int(cc.value)))
+                events.append((cc_tick, 1, "cc", cc_num, cc_val))
             events.sort(key=lambda e: (e[0], e[1], e[3]))
 
             last = 0
-            for tick, _, kind, pitch, vel in events:
+            for tick, _, kind, param1, param2 in events:
                 delta = max(0, tick - last)
                 if kind == "on":
                     mtrack.append(mido.Message(
-                        "note_on", channel=ch, note=pitch, velocity=vel, time=delta,
+                        "note_on", channel=ch, note=param1, velocity=param2, time=delta,
+                    ))
+                elif kind == "cc":
+                    mtrack.append(mido.Message(
+                        "control_change", channel=ch, control=param1, value=param2, time=delta,
                     ))
                 else:
                     mtrack.append(mido.Message(
-                        "note_off", channel=ch, note=pitch, velocity=0, time=delta,
+                        "note_off", channel=ch, note=param1, velocity=0, time=delta,
                     ))
                 last = tick
             mtrack.append(mido.MetaMessage("end_of_track", time=0))

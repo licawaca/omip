@@ -89,3 +89,14 @@ tools/ffmpeg/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ── 前端 / Node / Rust / Tauri 构建产物 ─────────────────────────────
+node_modules/
+frontend/dist/
+src-tauri/target/
+src-tauri/gen/
+
+# ── 发布私钥（绝不进入仓库）─────────────────────────────────────────
+*.key
+*.pem
+ed25519_private_key*

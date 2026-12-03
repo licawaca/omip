@@ -46,7 +46,9 @@ param(
 
     [switch]$InstallOnly,
 
-    [switch]$Reconfigure
+    [switch]$Reconfigure,
+
+    [switch]$IncrementalUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -173,7 +175,7 @@ Write-Info "uv 缓存目录：$uvCacheDir"
 Write-Info "uv Python 安装目录：$uvPythonDir"
 
 Write-Log '==================== 运行开始 ====================' 'RUN'
-Write-Log "参数：GpuProfile=$GpuProfile Mirror=$Mirror InstallOnly=$InstallOnly Reconfigure=$Reconfigure" 'RUN'
+Write-Log "参数：GpuProfile=$GpuProfile Mirror=$Mirror InstallOnly=$InstallOnly Reconfigure=$Reconfigure IncrementalUpdate=$IncrementalUpdate" 'RUN'
 
 # ---------------------------------------------------------------- 单实例互斥
 # 与启动器共用同一把全局锁：安装向导收尾、启动器自动补装、用户手工执行
@@ -223,14 +225,23 @@ if (-not $uv) {
 Write-Info "使用 uv：$uv"
 
 # ---------------------------------------------------------------- 下载源
-$pypiIndex = 'https://pypi.org/simple'
+$pypiIndexes = @(
+    'https://pypi.org/simple',
+    'https://mirrors.aliyun.com/pypi/simple'
+)
 if ($Mirror -eq 'cn') {
-    $pypiIndex = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+    $pypiIndexes = @(
+        'https://mirrors.aliyun.com/pypi/simple',
+        'https://pypi.tuna.tsinghua.edu.cn/simple',
+        'https://pypi.mirrors.ustc.edu.cn/simple',
+        'https://pypi.org/simple'
+    )
 }
+$pypiIndex = $pypiIndexes[0]
 # CUDA wheel 专用索引（与上面的 PyPI 索引分开，避免 CPU wheel 混入）
 $torchIndexNju = 'https://mirror.nju.edu.cn/pytorch/whl'
 $torchIndexOfficial = 'https://download.pytorch.org/whl'
-Write-Info "下载源：$Mirror（PyPI = $pypiIndex；CUDA wheels = $torchIndexNju / $torchIndexOfficial）"
+Write-Info "下载源：$Mirror（PyPI = $($pypiIndexes -join ' -> ')；CUDA wheels = $torchIndexNju / $torchIndexOfficial）"
 
 # ---------------------------------------------------------------- 虚拟环境
 if (-not (Test-Path $venvPython)) {
@@ -359,10 +370,17 @@ function Invoke-UvPip {
         [string[]]$Packages,
         [string[]]$Extra = @()
     )
-    $uvArgs = @('pip', 'install', '--python', $venvPython, '--index-url', $pypiIndex)
-    if ($Extra) { $uvArgs += $Extra }
-    if ($Packages) { $uvArgs += $Packages }
-    Invoke-Uv @uvArgs
+    for ($i = 0; $i -lt $pypiIndexes.Count; $i++) {
+        $idx = $pypiIndexes[$i]
+        $uvArgs = @('pip', 'install', '--python', $venvPython, '--index-url', $idx)
+        if ($Extra) { $uvArgs += $Extra }
+        if ($Packages) { $uvArgs += $Packages }
+        Invoke-Uv @uvArgs
+        if ($script:uvExit -eq 0) { return }
+        if ($i -lt ($pypiIndexes.Count - 1)) {
+            Write-Warn2 "PyPI 源 $idx 安装失败（退出码 $($script:uvExit)），自动切换备用源重试…"
+        }
+    }
 }
 
 # ---------------------------------------------------------------- torch 校验
@@ -645,7 +663,7 @@ function Install-TorchStack {
     $indexes = @()
     $extra = @()
     if ($Profile -eq 'cpu') {
-        $indexes += $pypiIndex
+        $indexes += $pypiIndexes
     } else {
         if ($Mirror -eq 'cn') {
             $indexes += "$torchIndexNju/$Profile"
@@ -672,7 +690,7 @@ function Install-TorchStack {
                     Write-Info "从本地缓存安装 torch：$wheelPath"
                     # 本地 torch wheel 只装 torch，刻意不带 --reinstall-package：
                     # 否则 uv 会顺手把 torchaudio 也按 PyPI 源重装成纯 CPU 版。
-                    Invoke-Uv pip install --python $venvPython --index-url $pypiIndex $wheelPath
+                    Invoke-UvPip -Packages @($wheelPath)
                     if ($script:uvExit -eq 0) {
                         # 必须先拼成一维数组再用 @taArgs splat：在 PS 5.1 中把 `@($extra)`
                         # 直接作为位置参数传给 ValueFromRemainingArguments，会把整组参数
@@ -781,8 +799,15 @@ function Test-Problems {
     return $false
 }
 
-$torchNeeded = (Test-Problems @('torch', 'torchaudio')) -or $Reconfigure -or
-               (-not (Test-TorchProfile $resolvedProfile))
+$torchOkNow = Test-TorchProfile $resolvedProfile
+$torchNeeded = (-not $torchOkNow) -or (Test-Problems @('torch', 'torchaudio'))
+if ($Reconfigure -and -not $IncrementalUpdate) {
+    $torchNeeded = $true
+}
+if ($IncrementalUpdate -and $torchOkNow) {
+    Write-Info "增量更新模式：现有 CUDA/CPU PyTorch 环境已满足，跳过重装 torch"
+    $torchNeeded = $false
+}
 if ($torchNeeded) {
     if (-not (Install-TorchStack $resolvedProfile)) {
         Exit-Fail ("torch / torchaudio 安装失败或装成了纯 CPU 版（档位 $resolvedProfile）。" +
@@ -823,25 +848,27 @@ if ($engineDeps.Count -gt 0) {
     if ($script:uvExit -ne 0) { Exit-Fail "安装 $($engineDeps -join ' ') 失败" }
 }
 
-$pyside = @()
-if (Test-Problems @('PySide6-Essentials')) { $pyside += 'PySide6-Essentials' }
-if (Test-Problems @('PySide6-Addons')) { $pyside += 'PySide6-Addons' }
-if (Test-Problems @('shiboken6')) { $pyside += 'shiboken6' }
-if ($pyside.Count -gt 0) {
-    Write-Info "安装 Qt 组件：$($pyside -join ' ')"
-    Invoke-UvPip -Packages $pyside
-    if ($script:uvExit -ne 0) { Exit-Fail "安装 $($pyside -join ' ') 失败" }
-}
+# PySide6 / Qt 已于 v1.0.0 正式退场（前端改用 Tauri 2 WebView2），此处不再安装 Qt 运行时。
 
 $rest = @()
-foreach ($name in @('demucs', 'mido', 'pretty_midi', 'tinysoundfont',
+foreach ($name in @('demucs', 'einops', 'fastapi', 'uvicorn', 'websockets',
+                    'cryptography', 'mido', 'pretty_midi', 'tinysoundfont',
                     'scipy', 'librosa', 'soundfile', 'soxr')) {
-    if (Test-Problems @($name)) { $rest += $name }
+    if (Test-Problems @($name)) {
+        if ($name -eq 'uvicorn') { $rest += 'uvicorn[standard]' } else { $rest += $name }
+    }
 }
 if ($rest.Count -gt 0) {
     Write-Info "安装其余依赖：$($rest -join ' ')"
     Invoke-UvPip -Packages $rest
     if ($script:uvExit -ne 0) { Exit-Fail "安装 $($rest -join ' ') 失败" }
+}
+
+# rotary-embedding-torch 以 --no-deps 安装，严防回落 PyPI 覆盖已安装的 CUDA 版 torch
+if (Test-Problems @('rotary-embedding-torch')) {
+    Write-Info "安装 rotary-embedding-torch（--no-deps，保护现有 torch）"
+    Invoke-UvPip -Packages @('rotary-embedding-torch') -Extra @('--no-deps')
+    if ($script:uvExit -ne 0) { Exit-Fail "安装 rotary-embedding-torch 失败" }
 }
 
 # ---------------------------------------------------------------- 复验

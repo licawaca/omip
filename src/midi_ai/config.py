@@ -8,9 +8,13 @@
 
 from __future__ import annotations
 
+import base64
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import pathlib
+import re
 import stat
 import sys
 import threading
@@ -19,7 +23,7 @@ from typing import Any
 
 APP_NAME = "omip"
 APP_EN_NAME = "omip"
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
 
 # ---------------------------------------------------------------------------
 # 路径解析
@@ -67,17 +71,34 @@ FFPROBE = FFMPEG_DIR / "ffprobe.exe"
 # ---------------------------------------------------------------------------
 
 
+def _is_dir_writable(path: pathlib.Path) -> bool:
+    """探测目录是否可写（用于 Program Files 等只读安装目录兜底）。"""
+    try:
+        if not path.exists():
+            return False
+        probe = path / f".omip_write_probe_{os.getpid()}_{threading.get_ident()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _fallback_localappdata_dir() -> pathlib.Path:
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = str(pathlib.Path.home() / "AppData" / "Local")
+    return pathlib.Path(base) / APP_NAME
+
+
 def user_data_dir() -> pathlib.Path:
     """用户级数据目录。
 
-    打包态：``%LOCALAPPDATA%\\MIDI AI Studio``（安装目录只读也能运行）。
-    开发态：项目内 ``.user_data``，避免污染系统目录。
+    打包态或安装目录只读时（如 Program Files）：自动回退 ``%LOCALAPPDATA%\\omip``；
+    可写开发态：项目内 ``.user_data``，避免污染系统目录。
     """
-    if getattr(sys, "frozen", False):
-        base = os.environ.get("LOCALAPPDATA")
-        if not base:
-            base = str(pathlib.Path.home() / "AppData" / "Local")
-        return pathlib.Path(base) / APP_NAME
+    if getattr(sys, "frozen", False) or not _is_dir_writable(PROJECT_ROOT):
+        return _fallback_localappdata_dir()
     return PROJECT_ROOT / ".user_data"
 
 
@@ -183,23 +204,270 @@ def set_model_root_dir(path: os.PathLike | str) -> pathlib.Path:
     return target
 
 
+_LEGACY_SEPARATION_MAP: dict[str, str] = {
+    "demucs_6s": "bs_roformer_6s",
+    "mel_band_roformer": "bs_roformer_6s",
+}
+
+DEFAULT_UPDATE_SOURCE_URL = "https://api.github.com/repos/licawaca/omip/releases/latest"
+
+
 def default_separation_model() -> str:
-    """读取持久化的默认分离模型；缺省或非法时回退 ``demucs_6s``（6 轨含钢琴）。"""
+    """读取持久化的默认分离模型；自动迁移旧版 ``demucs_6s`` 配置至 ``bs_roformer_6s``。"""
     raw = str(load_app_settings().get("separation_model") or "").strip()
+    raw = _LEGACY_SEPARATION_MAP.get(raw, raw)
     valid = {k for k, *_ in SEPARATION_MODELS}
-    return raw if raw in valid else "demucs_6s"
+    return raw if raw in valid else "bs_roformer_6s"
 
 
 def set_default_separation_model(key: str) -> str:
-    """持久化用户选择的默认分离模型。"""
+    """持久化用户选择的默认分离模型（兼容旧键自动迁移）。"""
+    mapped = _LEGACY_SEPARATION_MAP.get(str(key).strip(), str(key).strip())
     valid = {k for k, *_ in SEPARATION_MODELS}
-    chosen = key if key in valid else "demucs_6s"
+    chosen = mapped if mapped in valid else "bs_roformer_6s"
     update_app_settings({"separation_model": chosen})
     return chosen
 
+
+def default_transcription_engine() -> str:
+    """读取默认钢琴转写引擎（默认 ``ensemble_pro``）。"""
+    raw = str(load_app_settings().get("transcription_engine") or "").strip()
+    valid = {"ensemble_pro", "transkun", "aria_amt", "bytedance_hr", "muscriptor_medium"}
+    return raw if raw in valid else "ensemble_pro"
+
+
+def set_default_transcription_engine(key: str) -> str:
+    valid = {"ensemble_pro", "transkun", "aria_amt", "bytedance_hr", "muscriptor_medium"}
+    chosen = key if key in valid else "ensemble_pro"
+    update_app_settings({"transcription_engine": chosen})
+    return chosen
+
+
+def update_source_url() -> str:
+    raw = str(load_app_settings().get("update_source_url") or "").strip()
+    return raw or DEFAULT_UPDATE_SOURCE_URL
+
+
+def set_update_source_url(url: str) -> str:
+    cleaned = str(url or "").strip() or DEFAULT_UPDATE_SOURCE_URL
+    update_app_settings({"update_source_url": cleaned})
+    return cleaned
+
+
+def auto_check_update_enabled() -> bool:
+    """是否每次启动自动静默检查更新（默认开启）。"""
+    raw = load_app_settings().get("auto_check_update")
+    if isinstance(raw, bool):
+        return raw
+    return True
+
+
+def set_auto_check_update(enabled: bool) -> bool:
+    val = bool(enabled)
+    update_app_settings({"auto_check_update": val})
+    return val
+
+
+def disable_animations_enabled() -> bool:
+    """是否关闭全部界面动画效果（默认 False = 保留流畅动效）。"""
+    raw = load_app_settings().get("disable_animations")
+    if isinstance(raw, bool):
+        return raw
+    return False
+
+
+def set_disable_animations(enabled: bool) -> bool:
+    val = bool(enabled)
+    update_app_settings({"disable_animations": val})
+    return val
+
+
+def default_device_pref() -> str:
+    """读取首选计算设备（auto / cuda / cpu）。"""
+    raw = str(load_app_settings().get("device") or "auto").strip().lower()
+    return raw if raw in {"auto", "cuda", "cpu"} else "auto"
+
+
+def set_default_device_pref(device: str) -> str:
+    raw = str(device or "auto").strip().lower()
+    chosen = raw if raw in {"auto", "cuda", "cpu"} else "auto"
+    update_app_settings({"device": chosen})
+    return chosen
+
+
+def user_output_dir() -> pathlib.Path:
+    """默认输出目录：用户自定义有效时优先，否则回退 ``OUTPUT_DIR``。"""
+    raw = load_app_settings().get("output_dir")
+    if raw:
+        try:
+            candidate = pathlib.Path(str(raw)).expanduser()
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            pass
+    return OUTPUT_DIR
+
+
+def set_user_output_dir(path: os.PathLike | str) -> pathlib.Path:
+    target = pathlib.Path(path).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    update_app_settings({"output_dir": str(target)})
+    return target
+
+
+DEFAULT_ADVANCED_TRANSCRIBE: dict[str, Any] = {
+    "onset_threshold": 0.5,
+    "frame_threshold": 0.3,
+    "minimum_note_length": 60.0,
+    "segment_size": 16.0,
+    "segment_hop": 8.0,
+    "discard_second_half": False,
+    "merge_incomplete": True,
+}
+
+
+def default_advanced_transcribe_params() -> dict[str, Any]:
+    """读取可持久化高级转写参数，缺失字段自动填充默认值。"""
+    raw = load_app_settings().get("advanced_transcribe")
+    merged = dict(DEFAULT_ADVANCED_TRANSCRIBE)
+    if isinstance(raw, dict):
+        for k, default_val in DEFAULT_ADVANCED_TRANSCRIBE.items():
+            if k not in raw:
+                continue
+            val = raw[k]
+            try:
+                if isinstance(default_val, bool):
+                    merged[k] = bool(val)
+                else:
+                    merged[k] = float(val)
+            except (TypeError, ValueError):
+                pass
+    # 旧版本默认 segment_hop=4.0 会触发 Transkun 4x 重叠碎音拼接 Bug；仅当显式沿用旧默认组合时自动升级到原生 8.0s
+    if (
+        abs(float(merged.get("segment_hop", 8.0)) - 4.0) < 1e-6
+        and abs(float(merged.get("segment_size", 16.0)) - 16.0) < 1e-6
+        and not bool(merged.get("discard_second_half", False))
+    ):
+        merged["segment_hop"] = 8.0
+    return merged
+
+
+def set_advanced_transcribe_params(patch: dict[str, Any]) -> dict[str, Any]:
+    """合并并持久化高级转写参数。"""
+    cur = default_advanced_transcribe_params()
+    if isinstance(patch, dict):
+        for k, default_val in DEFAULT_ADVANCED_TRANSCRIBE.items():
+            if k not in patch:
+                continue
+            val = patch[k]
+            try:
+                if isinstance(default_val, bool):
+                    cur[k] = bool(val)
+                else:
+                    cur[k] = float(val)
+            except (TypeError, ValueError):
+                pass
+    update_app_settings({"advanced_transcribe": cur})
+    return cur
+
+
+_SECRET_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{6,}")
+
+
+def mask_secret(text: str) -> str:
+    """对日志和错误消息中的 Hugging Face Token 进行不可逆打码脱敏。"""
+    if not text:
+        return ""
+    return _SECRET_TOKEN_RE.sub("hf_***", str(text))
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+    ]
+
+
+def _dpapi_protect(raw_bytes: bytes) -> bytes:
+    if os.name != "nt":
+        return base64.b64encode(raw_bytes)
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+    in_blob = _DATA_BLOB(len(raw_bytes), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptProtectData(
+        ctypes.byref(in_blob), "omip_hf_token", None, None, None, 0x01, ctypes.byref(out_blob)
+    ):
+        raise OSError("Windows DPAPI CryptProtectData 失败")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(cipher_bytes: bytes) -> bytes:
+    if os.name != "nt":
+        return base64.b64decode(cipher_bytes)
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = ctypes.create_string_buffer(cipher_bytes, len(cipher_bytes))
+    in_blob = _DATA_BLOB(len(cipher_bytes), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+    ):
+        raise OSError("Windows DPAPI CryptUnprotectData 失败")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def save_hf_token(token: str) -> None:
+    """使用 Windows DPAPI 加密保存 HF Token（绝不以明文写入 settings.json）。"""
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        delete_hf_token()
+        return
+    encrypted = _dpapi_protect(cleaned.encode("utf-8"))
+    b64 = base64.b64encode(encrypted).decode("ascii")
+    with _SETTINGS_WRITE_LOCK:
+        data = load_app_settings()
+        data.pop("hf_token", None)
+        data.pop("huggingface_token", None)
+        data["hf_token_dpapi"] = b64
+        save_app_settings(data)
+
+
+def load_hf_token() -> str:
+    """读取并解密已保存的 HF Token；未配置或损坏时返回空串。"""
+    raw = load_app_settings().get("hf_token_dpapi")
+    if not raw:
+        return ""
+    try:
+        cipher = base64.b64decode(str(raw).encode("ascii"))
+        return _dpapi_unprotect(cipher).decode("utf-8").strip()
+    except Exception:
+        return ""
+
+
+def delete_hf_token() -> None:
+    with _SETTINGS_WRITE_LOCK:
+        data = load_app_settings()
+        data.pop("hf_token", None)
+        data.pop("huggingface_token", None)
+        data.pop("hf_token_dpapi", None)
+        save_app_settings(data)
+
+
+def has_hf_token() -> bool:
+    return bool(load_hf_token())
+
 # 输出 / 缓存 / 日志 / 模型缓存的根目录：
-# 开发态在项目内；打包态在用户目录（否则会往只读的安装目录写文件）。
-WRITE_ROOT = USER_DATA_DIR if getattr(sys, "frozen", False) else PROJECT_ROOT
+# 开发态在项目内；打包态或只读目录回退到用户目录。
+_USE_USER_ROOT = getattr(sys, "frozen", False) or not _is_dir_writable(PROJECT_ROOT)
+WRITE_ROOT = USER_DATA_DIR if _USE_USER_ROOT else PROJECT_ROOT
 
 OUTPUT_DIR = WRITE_ROOT / "output"
 CACHE_DIR = WRITE_ROOT / ".cache"
@@ -224,34 +492,42 @@ DEMUCS_SOURCES = ["drums", "bass", "other", "vocals"]
 
 #: 音源分离模型选项：(model_key, 界面场景名, 底层模型名, 最低推荐显存档位)
 SEPARATION_MODELS: tuple[tuple[str, str, str, str], ...] = (
-    ("demucs_6s", "6 轨含钢琴（推荐 · 4G+）", "htdemucs_6s", "4g"),
-    ("demucs", "标准 4 轨（快 · 4G+）", "htdemucs", "4g"),
-    ("demucs_ft", "高质 4 轨（更干净 · 6G+）", "htdemucs_ft", "6g"),
+    ("bs_roformer_6s", "BS-RoFormer 6 轨（旗舰 · 含钢琴推荐）", "bs_roformer_6s", "6g"),
+    ("bs_roformer_4s", "BS-RoFormer 4 轨（超精分离）", "bs_roformer_4s", "6g"),
+    ("demucs_ft", "Demucs htdemucs_ft（经典 4 轨）", "htdemucs_ft", "6g"),
+    ("demucs", "Demucs htdemucs（轻量 4 轨）", "htdemucs", "4g"),
 )
 
 #: 工作台紧凑下拉框短名
 SEPARATION_MODEL_SHORT_LABELS: dict[str, str] = {
-    "demucs_6s": "6 轨含钢琴",
-    "demucs": "标准 4 轨",
-    "demucs_ft": "高质 4 轨",
+    "bs_roformer_6s": "BS-RoFormer 6 轨",
+    "bs_roformer_4s": "BS-RoFormer 4 轨",
+    "demucs_ft": "Demucs htdemucs_ft",
+    "demucs": "Demucs htdemucs",
 }
 
 #: 模型推荐最低显存档位：cpu / 4g / 6g / 8g
 MODEL_MIN_TIER: dict[str, str] = {
     "transkun": "cpu",
     "aria_amt": "4g",
-    "demucs_6s": "4g",
-    "demucs": "4g",
+    "bytedance_hr": "4g",
+    "bs_roformer_6s": "6g",
+    "bs_roformer_4s": "6g",
     "demucs_ft": "6g",
+    "demucs": "4g",
+    "muscriptor_medium": "6g",
 }
 
 # 各模型在「模型存放根目录」下的主权重相对路径：下载落盘与存在性检测共用。
 MODEL_WEIGHT_RELATIVE: dict[str, pathlib.Path] = {
     "transkun": pathlib.Path("transkun") / "2.0.pt",
     "aria_amt": pathlib.Path("aria_amt") / "piano-medium-double-1.0.safetensors",
-    "demucs_6s": pathlib.Path("demucs_6s") / "5c90dfd2-34c22ccb.th",
+    "bytedance_hr": pathlib.Path("bytedance_hr") / "CRNN_note_F1=0.9677_pedal_F1=0.9186.pth",
+    "bs_roformer_6s": pathlib.Path("bs_roformer_6s") / "BS-Rofo-SW-Fixed.ckpt",
+    "bs_roformer_4s": pathlib.Path("bs_roformer_4s") / "model_bs_roformer_ep_17_sdr_9.6568.ckpt",
     "demucs": pathlib.Path("demucs") / "htdemucs.th",
     "demucs_ft": pathlib.Path("demucs_ft") / "f7e0c4bc-ba3fe64a.th",
+    "muscriptor_medium": pathlib.Path("muscriptor") / "model.safetensors",
 }
 
 _DEMUCS_FT_FILES = (
@@ -269,7 +545,8 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         "package": ("transkun", "pretrained/2.0.pt"),
         "extra": [("transkun", "pretrained/2.0.conf")],
         "sha256": None,
-        "note": "权重与配置已随包内置，直接本地复制",
+        "license": "MIT",
+        "note": "古典与流行钢琴主力转写模型，权重已内置，点击即可本地复制就绪。",
     },
     "aria_amt": {
         "urls": [
@@ -281,11 +558,80 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
             "https://huggingface.co/AEmotionStudio/aria-amt-models/resolve/main/piano-medium-double-1.0.safetensors",
         ],
         "package": None,
-        # 两个上游仓库的 Git LFS OID（真实文件 SHA256，注意 Xet 的 ETag 是 xetHash 而非 SHA256）；
-        # expected_size 用于防截断落盘。
         "sha256": "089d3129dbe93246aeda55efe668c8a48af08afaf9dd15c64cef0a07c0fb30a4",
         "expected_size": 446_577_344,
-        "note": "Aria-AMT 钢琴转写旗舰权重（国内 HF 镜像优先 + 多线程分片加速）",
+        "license": "Apache-2.0",
+        "note": "擅长大混响与实录钢琴声学表现，自动支持极弱音保护与长曲防截断。",
+    },
+    "bytedance_hr": {
+        "urls": [
+            "https://hf-mirror.com/Genius-Society/piano_trans/resolve/main/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth",
+            "https://hf-cdn.sufy.com/Genius-Society/piano_trans/resolve/main/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth",
+            "https://huggingface.co/Genius-Society/piano_trans/resolve/main/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth",
+            "https://zenodo.org/record/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1",
+        ],
+        "package": None,
+        "sha256": None,
+        "license": "CC BY 4.0",
+        "note": "和弦与延音踏板识别稳定，既是独立引擎也是三模型融合核心成员。",
+    },
+    "bs_roformer_6s": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_6s") / "BS-Rofo-SW-Fixed.ckpt",
+                "urls": [
+                    "https://hf-cdn.sufy.com/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                    "https://hf-mirror.com/FractalSurfer/BS-RoFormer-SW-6stem/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                    "https://hf-mirror.com/ChanTrail/BS-RoFormer/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                    "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                    "https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                    "https://hf-mirror.com/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_6s") / "BS-Rofo-SW-Fixed.yaml",
+                "urls": [
+                    "https://hf-cdn.sufy.com/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                    "https://hf-mirror.com/FractalSurfer/BS-RoFormer-SW-6stem/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                    "https://hf-mirror.com/ChanTrail/BS-RoFormer/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                    "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                    "https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                    "https://hf-mirror.com/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "默认首选：可将歌曲拆成钢琴、吉他、人声、鼓组、贝斯与其他乐器共 6 轨。",
+    },
+    "bs_roformer_4s": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_4s") / "model_bs_roformer_ep_17_sdr_9.6568.ckpt",
+                "urls": [
+                    "https://ghfast.top/https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.12/model_bs_roformer_ep_17_sdr_9.6568.ckpt",
+                    "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.12/model_bs_roformer_ep_17_sdr_9.6568.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_4s") / "config_bs_roformer_384_8_2_485100.yaml",
+                "urls": [
+                    "https://ghfast.top/https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.12/config_bs_roformer_384_8_2_485100.yaml",
+                    "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.12/config_bs_roformer_384_8_2_485100.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "高精度 4 轨分离（人声/鼓组/贝斯/伴奏其他），干净度优于传统 Demucs。",
     },
     "demucs": {
         "urls": [
@@ -296,19 +642,8 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         ],
         "package": None,
         "sha256": None,
-        "note": "标准 4 轨分离权重（魔搭国内高速源优先）",
-    },
-    "demucs_6s": {
-        "urls": [
-            "https://www.modelscope.cn/models/pengzhendong/uvr-demucs/resolve/master/v3_v4_repo/5c90dfd2-34c22ccb.th",
-            "https://www.modelscope.cn/models/Zzzzzzorz/BandBuddy-Models/resolve/master/5c90dfd2-34c22ccb.th",
-            "https://hf-mirror.com/Derur/UVR-models/resolve/main/htdemucs_6s/5c90dfd2-34c22ccb.th",
-            "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
-        ],
-        "package": None,
-        "extra": [("demucs", "remote/htdemucs_6s.yaml")],
-        "sha256": None,
-        "note": "6 轨乐器分离权重（含独立钢琴与吉他，魔搭国内高速源优先）",
+        "license": "MIT",
+        "note": "轻量级 4 轨分离模型，体积小巧，适合 4GB 显存或纯 CPU 电脑兜底使用。",
     },
     "demucs_ft": {
         "files": [
@@ -329,19 +664,52 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         "package": None,
         "extra": [("demucs", "remote/htdemucs_ft.yaml")],
         "sha256": None,
-        "note": "高质 4 轨分离权重（4 个文件，魔搭国内高速源优先）",
+        "license": "MIT",
+        "note": "经典精细微调版 4 轨分离（共 4 个权重文件），可与 BS-RoFormer 音色对比。",
+    },
+    "muscriptor_medium": {
+        "requires_token": True,
+        "hf_repo": "MuScriptor/muscriptor-medium",
+        "license": "CC BY-NC 4.0",
+        "files": [
+            {
+                "rel": pathlib.Path("muscriptor") / "model.safetensors",
+                "urls": [
+                    "https://hf-mirror.com/MuScriptor/muscriptor-medium/resolve/main/model.safetensors",
+                    "https://huggingface.co/MuScriptor/muscriptor-medium/resolve/main/model.safetensors",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("muscriptor") / "config.json",
+                "urls": [
+                    "https://hf-mirror.com/MuScriptor/muscriptor-medium/resolve/main/config.json",
+                    "https://huggingface.co/MuScriptor/muscriptor-medium/resolve/main/config.json",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "note": "多乐器高精度大模型，需先通过 4 步向导绑定 Hugging Face Read 密钥方可使用。",
     },
 }
 
 
+def _resolve_model_key(key: str) -> str:
+    return _LEGACY_SEPARATION_MAP.get(key, key)
+
+
 def model_required_files(key: str) -> list[pathlib.Path]:
     """返回该模型完整就绪所需的全部权重文件路径（支持多文件模型如 htdemucs_ft）。"""
+    eff = _resolve_model_key(key)
     root = model_root_dir()
-    spec = MODEL_DOWNLOAD_SOURCES.get(key, {})
+    spec = MODEL_DOWNLOAD_SOURCES.get(eff, {})
     files = spec.get("files")
     if files:
         return [root / pathlib.Path(entry["rel"]) for entry in files]
-    return [root / MODEL_WEIGHT_RELATIVE[key]]
+    return [root / MODEL_WEIGHT_RELATIVE[eff]]
 
 
 def model_weight_candidates(key: str) -> list[pathlib.Path]:
@@ -350,7 +718,8 @@ def model_weight_candidates(key: str) -> list[pathlib.Path]:
     严格单一路径：不再回退随包 / 已安装包 / 开发目录里的隐藏副本，
     避免出现「模型目录为空却显示已加载」的矛盾。
     """
-    return [model_root_dir() / MODEL_WEIGHT_RELATIVE[key]]
+    eff = _resolve_model_key(key)
+    return [model_root_dir() / MODEL_WEIGHT_RELATIVE[eff]]
 
 
 _SAFETENSORS_MAX_HEADER = 100 << 20
@@ -440,8 +809,45 @@ def torch_zip_integrity(path: os.PathLike | str) -> tuple[bool, str]:
     return True, ""
 
 
+def safe_load_roformer_yaml(path: os.PathLike | str) -> dict[str, Any]:
+    """安全加载含 ``!!python/tuple`` 的 RoFormer YAML 配置（拒绝任意危险标签）。"""
+    import yaml  # noqa: PLC0415
+
+    class _RoformerYamlLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_python_tuple(loader: yaml.Loader, node: yaml.Node) -> tuple[Any, ...]:
+        return tuple(loader.construct_sequence(node))
+
+    _RoformerYamlLoader.add_constructor("tag:yaml.org,2002:python/tuple", _construct_python_tuple)
+    raw = pathlib.Path(path).read_text(encoding="utf-8")
+    data = yaml.load(raw, Loader=_RoformerYamlLoader)  # noqa: S506
+    if not isinstance(data, dict):
+        raise ValueError("YAML 根节点不是字典")
+    return data
+
+
+def yaml_integrity(path: os.PathLike | str) -> tuple[bool, str]:
+    """校验 YAML 配置文件：非空、非 HTML/Git LFS 指针、可安全解析。"""
+    p = pathlib.Path(path)
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        return False, f"无法读取：{exc}"
+    if not raw:
+        return False, "配置文件为空"
+    head = raw[:128].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"version https://git-lfs.github.com/")):
+        return False, "配置文件实际为网页或 Git LFS 指针文本，请重新下载"
+    try:
+        safe_load_roformer_yaml(p)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"YAML 解析失败：{exc}"
+    return True, ""
+
+
 def weight_file_complete(path: os.PathLike | str) -> tuple[bool, str]:
-    """单个权重文件是否可用：存在、非空；``.safetensors`` / PyTorch ZIP 额外做结构完整性校验。"""
+    """单个权重或配置文件是否可用：存在、非空；对 safetensors / PyTorch ZIP / YAML / JSON 做结构校验。"""
     p = pathlib.Path(path)
     try:
         st = p.stat()
@@ -465,6 +871,14 @@ def weight_file_complete(path: os.PathLike | str) -> tuple[bool, str]:
         res = safetensors_integrity(p)
     elif suffix in _TORCH_ZIP_EXTS:
         res = torch_zip_integrity(p)
+    elif suffix in (".yaml", ".yml"):
+        res = yaml_integrity(p)
+    elif suffix == ".json":
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            res = (True, "") if isinstance(obj, dict) else (False, "JSON 配置无效")
+        except Exception as exc:  # noqa: BLE001
+            res = (False, f"JSON 解析失败：{exc}")
     else:
         res = (True, "")
 
@@ -521,10 +935,11 @@ def find_model_weight(key: str) -> pathlib.Path | None:
 
 def model_weight_path(key: str) -> pathlib.Path:
     """有效权重路径：存在则返回首个存在者，否则返回自定义目录下的目标路径。"""
-    found = find_model_weight(key)
+    eff = _resolve_model_key(key)
+    found = find_model_weight(eff)
     if found is not None:
         return found
-    return model_root_dir() / MODEL_WEIGHT_RELATIVE[key]
+    return model_root_dir() / MODEL_WEIGHT_RELATIVE[eff]
 
 
 def transkun_weight_path() -> pathlib.Path:
@@ -542,7 +957,25 @@ def aria_amt_weight_path() -> pathlib.Path:
     return model_weight_path("aria_amt")
 
 
-def demucs_repo_dir(model_key: str = "demucs_6s") -> pathlib.Path:
+def bytedance_weight_path() -> pathlib.Path:
+    """ByteDance High-Res 钢琴转写权重路径。"""
+    return model_weight_path("bytedance_hr")
+
+
+def roformer_weight_and_config(model_key: str) -> tuple[pathlib.Path, pathlib.Path]:
+    """返回 RoFormer 的 (ckpt_path, yaml_path)。"""
+    reqs = model_required_files(model_key)
+    ckpt = next((p for p in reqs if p.suffix.lower() == ".ckpt"), reqs[0])
+    yaml_p = next((p for p in reqs if p.suffix.lower() in (".yaml", ".yml")), ckpt.with_suffix(".yaml"))
+    return ckpt, yaml_p
+
+
+def muscriptor_model_dir() -> pathlib.Path:
+    """MuScriptor 模型统一定向目录：``model_root_dir() / "muscriptor"``。"""
+    return model_root_dir() / "muscriptor"
+
+
+def demucs_repo_dir(model_key: str = "demucs") -> pathlib.Path:
     """demucs 本地权重仓库目录：支持 ``demucs`` / ``demucs_6s`` / ``demucs_ft``。"""
     if model_key in ("demucs_6s", "demucs_ft"):
         return model_root_dir() / model_key
@@ -557,13 +990,18 @@ def demucs_repo_dir(model_key: str = "demucs_6s") -> pathlib.Path:
 def resolve_soundfont(explicit: str | os.PathLike | None = None) -> pathlib.Path | None:
     """解析可用的 SoundFont。
 
-    优先级：显式配置路径 → 随包默认（MuseScore General）。
+    优先级：显式配置路径 → 用户设置 ``soundfont`` → 随包默认（MuseScore General）。
     返回 ``None`` 表示没有任何可用音色，调用方需给出提示而不是崩。
     """
     if explicit:
         p = pathlib.Path(str(explicit)).expanduser()
         if p.is_file():
             return p
+    configured = str(load_app_settings().get("soundfont") or "").strip()
+    if configured:
+        p_cfg = pathlib.Path(configured).expanduser()
+        if p_cfg.is_file():
+            return p_cfg
     if DEFAULT_SOUNDFONT.is_file():
         return DEFAULT_SOUNDFONT
     return None
@@ -571,7 +1009,7 @@ def resolve_soundfont(explicit: str | os.PathLike | None = None) -> pathlib.Path
 # 转写默认参数
 DEFAULT_SAMPLE_RATE = 44100
 DEFAULT_SEGMENT_SIZE = 16.0
-DEFAULT_SEGMENT_HOP = 8.0
+DEFAULT_SEGMENT_HOP = 4.0
 DEFAULT_MIDI_TEMPO = 120.0
 DEFAULT_MIDI_TICKS_PER_BEAT = 480
 

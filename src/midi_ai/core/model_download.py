@@ -43,6 +43,8 @@ from typing import Callable
 from ..config import (
     MODEL_DOWNLOAD_SOURCES,
     MODEL_WEIGHT_RELATIVE,
+    load_hf_token,
+    mask_secret,
     model_root_dir,
     safetensors_required_size,
     torch_zip_integrity,
@@ -97,6 +99,15 @@ _DIRECT_FIRST_HOSTS = (
 )
 
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) omip"
+
+
+def _build_request_headers(
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    headers = {"User-Agent": _USER_AGENT}
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
 
 
 class ModelDownloadError(RuntimeError):
@@ -979,6 +990,7 @@ def download_url(
     expected_size: int | None = None,
     slow_abort_speed: float = 0.0,
     slow_grace_seconds: float | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> DownloadOutcome:
     """从 URL 下载到 ``dest``，写 ``.part`` 临时文件，完成后原子重命名。
 
@@ -1065,7 +1077,7 @@ def download_url(
                 finished = True
                 break
 
-            headers = {"User-Agent": _USER_AGENT}
+            headers = _build_request_headers(extra_headers)
             if allow_parallel:
                 first_end = req_offset + PARALLEL_CHUNK_SIZE - 1
                 if expected_size and first_end >= expected_size:
@@ -1502,6 +1514,7 @@ def _download_single_target(
     timeout: int,
     stop_event: threading.Event | None,
     expected_size: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> DownloadOutcome:
     """下载或复制单个目标文件：优先续传已有 .part 来源，再按镜像顺序兜底。"""
     if dest.is_file():
@@ -1547,6 +1560,7 @@ def _download_single_target(
                 url, dest, progress, timeout, expected_sha256,
                 stop_event=stop_event, expected_size=expected_size,
                 slow_abort_speed=slow_limit,
+                extra_headers=extra_headers,
             )
             break
         except ModelDownloadCancelled:
@@ -1554,11 +1568,11 @@ def _download_single_target(
         except _SlowSource as exc:
             _check_stop(stop_event)
             slow_candidates.append((exc.avg_bps, url))
-            errors.append(f"{url} → {exc}")
-            log.warning("下载源过慢，保留断点切换备用源：%s（%s）", url, exc)
+            errors.append(mask_secret(f"{url} → {exc}"))
+            log.warning("下载源过慢，保留断点切换备用源：%s（%s）", url, mask_secret(str(exc)))
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{url} → {exc}")
-            log.warning("模型下载失败：%s", exc)
+            errors.append(mask_secret(f"{url} → {exc}"))
+            log.warning("模型下载失败：%s", mask_secret(str(exc)))
 
     # 若其余备用源全部不可用，但此前有可连通只是偏慢的源：按最快顺序回退并关闭慢速中断
     if outcome is None and slow_candidates:
@@ -1576,13 +1590,14 @@ def _download_single_target(
                     url, dest, progress, timeout, expected_sha256,
                     stop_event=stop_event, expected_size=expected_size,
                     slow_abort_speed=0.0,
+                    extra_headers=extra_headers,
                 )
                 break
             except ModelDownloadCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{url}（慢源回退） → {exc}")
-                log.warning("慢源回退下载失败：%s", exc)
+                errors.append(mask_secret(f"{url}（慢源回退） → {exc}"))
+                log.warning("慢源回退下载失败：%s", mask_secret(str(exc)))
 
     if outcome is None and package:
         try:
@@ -1614,6 +1629,12 @@ def download_model(
     root = model_root_dir()
     dest = root / MODEL_WEIGHT_RELATIVE[key]
     multi_files = spec.get("files")
+    extra_headers: dict[str, str] | None = None
+    if spec.get("requires_token"):
+        token = load_hf_token()
+        if not token:
+            raise ModelDownloadError("该受限模型需要配置 Hugging Face Read Token 并同意协议后方可下载。")
+        extra_headers = {"Authorization": f"Bearer {token}"}
 
     try:
         if multi_files:
@@ -1645,6 +1666,7 @@ def download_model(
                     timeout,
                     stop_event,
                     entry.get("expected_size"),
+                    extra_headers=extra_headers,
                 )
                 total_size += sub_out.size
                 if first_outcome is None:
@@ -1670,6 +1692,7 @@ def download_model(
             timeout,
             stop_event,
             spec.get("expected_size"),
+            extra_headers=extra_headers,
         )
         _copy_extra_files(spec.get("extra", []), dest.parent)
         outcome.key = key

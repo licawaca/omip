@@ -217,35 +217,35 @@ VRAM_TIER_BADGES: dict[str, str] = {
     "8g": "8G+",
 }
 
-#: 按本机显存划分的配置推荐组合（专注钢琴扒谱双旗舰 + 默认 6 轨含钢琴分离）
+#: 按本机显存划分的配置推荐组合（v1.0.0：BS-RoFormer 双旗舰 + Ensemble Pro 三模型融合）
 TIER_BUNDLES: dict[str, dict] = {
     "cpu": {
         "title": "纯 CPU 电脑",
-        "models": ("transkun", "demucs_6s"),
-        "separation_model": "demucs_6s",
-        "size_hint": "约 106 MB",
-        "summary": "推荐安装：Transkun 2.0 钢琴主力 + 6 轨含钢琴分离，无独显即可运行（CPU 内存约 2–3 GB）。",
+        "models": ("transkun", "demucs"),
+        "separation_model": "demucs",
+        "size_hint": "约 134 MB",
+        "summary": "推荐安装：Transkun 2.0 钢琴主力 + 标准 4 轨分离，无独显即可运行。",
     },
     "4g": {
         "title": "4G 显存",
-        "models": ("transkun", "demucs_6s"),
-        "separation_model": "demucs_6s",
-        "size_hint": "约 106 MB",
-        "summary": "推荐安装：Transkun 2.0 钢琴主力 + 6 轨含钢琴分离，4G 显存流畅不卡；复杂翻弹可按需加装 Aria-AMT。",
+        "models": ("transkun", "bytedance_hr", "demucs"),
+        "separation_model": "demucs",
+        "size_hint": "约 299 MB",
+        "summary": "推荐安装：Transkun 2.0 + ByteDance High-Res 双引擎融合 + 标准 4 轨分离，4G 显存流畅运行。",
     },
     "6g": {
         "title": "6G 显存",
-        "models": ("transkun", "aria_amt", "demucs_6s"),
-        "separation_model": "demucs_6s",
-        "size_hint": "约 552 MB",
-        "summary": "推荐安装：Transkun 2.0 + Aria-AMT 钢琴双旗舰 + 6 轨含钢琴分离。",
+        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_6s"),
+        "separation_model": "bs_roformer_6s",
+        "size_hint": "约 1.36 GB",
+        "summary": "推荐安装：Ensemble Pro 三模型融合 + BS-RoFormer 旗舰 6 轨分离。",
     },
     "8g": {
         "title": "8G 及以上显存",
-        "models": ("transkun", "aria_amt", "demucs_6s", "demucs_ft"),
-        "separation_model": "demucs_6s",
-        "size_hint": "约 872 MB",
-        "summary": "推荐安装：Transkun 2.0 + Aria-AMT 钢琴双旗舰 + 6 轨含钢琴分离 + 高质 4 轨分离。",
+        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_6s", "bs_roformer_4s"),
+        "separation_model": "bs_roformer_6s",
+        "size_hint": "约 1.89 GB",
+        "summary": "推荐安装：Ensemble Pro 三模型极精融合 + BS-RoFormer 6 轨 & 4 轨双旗舰分离。",
     },
 }
 

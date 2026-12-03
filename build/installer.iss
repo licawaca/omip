@@ -16,7 +16,7 @@
 ; =============================================================================
 
 #define MyAppName "omip"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "omip"
 ; ISPP 会把单花括号当作常量引用展开，字面花括号必须双写
 #define AppGuid "{{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}}"
@@ -32,7 +32,11 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL=
 DefaultDirName={localappdata}\Programs\omip
+UsePreviousAppDir=yes
 DefaultGroupName={#MyAppName}
+UsePreviousGroup=yes
+DirExistsWarning=no
+DisableDirPage=no
 ; 不预置程序组页（开始菜单快捷方式在 [Icons] 中显式声明）
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
@@ -71,18 +75,19 @@ MirrorCaption=依赖下载源：
 GpuChoiceCaption=PyTorch 运行档位：
 
 [Files]
-; 轻量启动器（负责启动前依赖自检，无黑框）
+; Tauri 2 原生宿主程序（WebView2 + Job Object + 三锁保护，替代旧版 launcher.cs）
 Source: "{#StageDir}\omip.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; 启动脚本与许可合规文件（不附带面向开发者的 README.md）
 Source: "{#StageDir}\main.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
-; 内置独立 uv（用于离线创建 .venv 与增量安装）
-Source: "{#StageDir}\bin\uv.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-; 环境自检与安装脚本（launcher.cs 已编译为根目录 omip.exe，不随包分发）
+; 内置独立 uv（用于离线创建 .venv 与增量安装，缺失时由 setup.ps1 回退系统 uv）
+Source: "{#StageDir}\bin\uv.exe"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+; 环境自检与安装脚本
 Source: "{#StageDir}\bootstrap\*"; DestDir: "{app}\bootstrap"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "*.pyc;*.pyo"
-; 程序源码与资源：严格排除 __pycache__、模型权重、开发用音色库
-Source: "{#StageDir}\src\*"; DestDir: "{app}\src"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "__pycache__;*.pyc;*.pyo;*.pt;*.pth;*.onnx;*.th;*.ckpt;*.safetensors;TimGM6mb.sf2;*.log;*.wav;*.mid;*.midi"
+; 程序源码与资源：严格排除旧 PySide6 GUI、__pycache__、模型权重、开发用音色库
+Source: "{#StageDir}\src\*"; DestDir: "{app}\src"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "__pycache__;*.pyc;*.pyo;*.pt;*.pth;*.onnx;*.th;*.ckpt;*.safetensors;TimGM6mb.sf2;*.log;*.wav;*.mid;*.midi;*\gui;*\gui\*"
 
 [Icons]
 ; 桌面图标
@@ -93,12 +98,14 @@ Name: "{group}\切换显卡或修复环境"; Filename: "powershell.exe"; Paramet
 Name: "{group}\卸载 omip"; Filename: "{uninstallexe}"; Comment: "卸载 omip"
 
 [Run]
-; 安装收尾：按向导选择自动配置运行环境（增量安装缺失依赖）。
-; 经 cmd.exe /c 启动可确保弹出可见控制台窗口，用户能实时看到下载/安装进度；
-; 不加 runhidden（Inno 默认即显示），并用 waituntilterminated 等脚本结束。
-Filename: "{cmd}"; Parameters: "/c powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -GpuProfile {code:GetGpuProfile} -Mirror {code:GetMirror} -InstallOnly"; Description: "{cm:RunSetupEnv}"; StatusMsg: "{cm:RunSetupEnv}"; Flags: waituntilterminated skipifsilent
-; 完成后默认勾选“立即运行”
+; 1. 首次全新安装：按向导选择配置全新 .venv 运行环境
+Filename: "{cmd}"; Parameters: "/c powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -GpuProfile {code:GetGpuProfile} -Mirror {code:GetMirror} -InstallOnly"; Description: "{cm:RunSetupEnv}"; StatusMsg: "{cm:RunSetupEnv}"; Flags: waituntilterminated skipifsilent; Check: IsFreshInstall
+; 2. 无损覆盖安装 / 静默更新（/UPDATE=1）：保留已有 .venv 与 PyTorch，先跑 check_env.py --quiet，仅缺新增包时增量补装；若断网失败下次启动 omip.exe 自动续跑
+Filename: "{cmd}"; Parameters: "/c """"{app}\.venv\Scripts\python.exe"""" """"{app}\bootstrap\check_env.py"""" --quiet || powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File """"{app}\bootstrap\setup.ps1"""" -IncrementalUpdate -InstallOnly"; StatusMsg: "正在检查并增量同步新增依赖..."; Flags: waituntilterminated runhidden; Check: IsUpgradeInstall
+; 3. 常规图形安装完成后默认勾选“立即运行”
 Filename: "{app}\omip.exe"; Description: "{cm:RunAppNow}"; Flags: postinstall nowait skipifsilent
+; 4. 软件内一键静默更新（/SILENT /UPDATE=1）收尾自动重拉新版 omip.exe（沙盒验收可通过 /SKIPRELAUNCH=1 跳过拉窗）
+Filename: "{app}\omip.exe"; Description: "{cm:RunAppNow}"; Flags: nowait; Check: ShouldAutoRelaunchAfterSilentUpdate
 
 [UninstallDelete]
 ; 卸载时一并清理随包生成的运行环境与运行数据。全部使用 {app} 相对路径，因此无论安装到哪个目录都能完整删空
@@ -139,6 +146,204 @@ var
   rCpu: TNewRadioButton;
   rCn: TNewRadioButton;
   rOfficial: TNewRadioButton;
+  DetectedExisting: Boolean;
+  DetectedDir: string;
+  DetectedVersion: string;
+  IsSameVersionInstall: Boolean;
+  DirDetectNotice: TNewStaticText;
+
+function IsUpgradeInstall: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\.venv\Scripts\python.exe'));
+end;
+
+function IsFreshInstall: Boolean;
+begin
+  Result := not IsUpgradeInstall;
+end;
+
+function IsSilentUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+function ShouldAutoRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := IsSilentUpdate and (ExpandConstant('{param:SKIPRELAUNCH|0}') <> '1');
+end;
+
+function HasExplicitDirParam: Boolean;
+var
+  I: Integer;
+  Arg: string;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    Arg := UpperCase(Trim(ParamStr(I)));
+    if Pos('/DIR=', Arg) = 1 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function FormatVersionLabel(const Ver: string): string;
+var
+  V: string;
+begin
+  V := Trim(Ver);
+  if V = '' then
+    Result := '旧版本'
+  else if (Pos('v', V) = 1) or (Pos('V', V) = 1) then
+    Result := V
+  else
+    Result := 'v' + V;
+end;
+
+function IsValidOmipDir(const Dir: string): Boolean;
+var
+  Base: string;
+begin
+  Result := False;
+  if (Dir = '') or (not DirExists(Dir)) then
+    Exit;
+  Base := AddBackslash(Dir);
+  Result :=
+    FileExists(Base + 'omip.exe') or
+    FileExists(Base + 'main.py') or
+    FileExists(Base + '.venv\Scripts\python.exe') or
+    FileExists(Base + 'src\midi_ai\__init__.py');
+end;
+
+function ReadVersionFromInitPy(const AppDir: string): string;
+var
+  InitPath: string;
+  Lines: TArrayOfString;
+  I: Integer;
+  Line: string;
+  QPos1, QPos2: Integer;
+  QuoteChar: string;
+begin
+  Result := '';
+  InitPath := AddBackslash(AppDir) + 'src\midi_ai\__init__.py';
+  if not FileExists(InitPath) then
+    Exit;
+  if not LoadStringsFromFile(InitPath, Lines) then
+    Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if Pos('__version__', Line) = 1 then
+    begin
+      QuoteChar := '"';
+      QPos1 := Pos('"', Line);
+      if QPos1 = 0 then
+      begin
+        QuoteChar := '''';
+        QPos1 := Pos('''', Line);
+      end;
+      if QPos1 > 0 then
+      begin
+        Delete(Line, 1, QPos1);
+        QPos2 := Pos(QuoteChar, Line);
+        if QPos2 > 1 then
+        begin
+          Result := Trim(Copy(Line, 1, QPos2 - 1));
+          Exit;
+        end;
+      end;
+    end;
+  end;
+end;
+
+function TryReadInstallFromReg(const RootKey: Integer; const SubKey: string; var OutDir: string; var OutVersion: string): Boolean;
+var
+  RawDir: string;
+  CandidateDir: string;
+  RegVer: string;
+begin
+  Result := False;
+  RawDir := '';
+  if not RegQueryStringValue(RootKey, SubKey, 'Inno Setup: App Path', RawDir) then
+    RawDir := '';
+  if Trim(RawDir) = '' then
+  begin
+    if not RegQueryStringValue(RootKey, SubKey, 'InstallLocation', RawDir) then
+      RawDir := '';
+  end;
+  CandidateDir := RemoveBackslashUnlessRoot(Trim(RawDir));
+  if not IsValidOmipDir(CandidateDir) then
+    Exit;
+
+  RegVer := '';
+  if not RegQueryStringValue(RootKey, SubKey, 'DisplayVersion', RegVer) then
+    RegVer := '';
+  RegVer := Trim(RegVer);
+  if RegVer = '' then
+    RegVer := ReadVersionFromInitPy(CandidateDir);
+
+  OutDir := CandidateDir;
+  OutVersion := RegVer;
+  Result := True;
+end;
+
+function DetectExistingInstall(var OutDir: string; var OutVersion: string): Boolean;
+begin
+  OutDir := '';
+  OutVersion := '';
+  Result :=
+    TryReadInstallFromReg(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}}_is1', OutDir, OutVersion) or
+    TryReadInstallFromReg(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}_is1', OutDir, OutVersion) or
+    TryReadInstallFromReg(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}}_is1', OutDir, OutVersion) or
+    TryReadInstallFromReg(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}_is1', OutDir, OutVersion);
+end;
+
+function IsWebView2Installed: Boolean;
+var
+  Ver: string;
+begin
+  Ver := '';
+  Result :=
+    (RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0')) or
+    (RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0')) or
+    (RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0'));
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  DetectedExisting := False;
+  DetectedDir := '';
+  DetectedVersion := '';
+  IsSameVersionInstall := False;
+
+  DetectedExisting := DetectExistingInstall(DetectedDir, DetectedVersion);
+  IsSameVersionInstall := DetectedExisting and (DetectedVersion <> '') and (CompareText(Trim(DetectedVersion), '{#MyAppVersion}') = 0);
+
+  if IsSameVersionInstall and (not WizardSilent) and (not IsSilentUpdate) and (not HasExplicitDirParam) then
+  begin
+    if MsgBox('已检测到本机已安装相同版本 omip ' + FormatVersionLabel(DetectedVersion) + '（位于：' + DetectedDir + '）。'#13#10#13#10'是否重新安装？'#13#10'（重新安装仅覆盖程序文件，不会清除您的用户数据、设置、已下载模型与 CUDA 运行环境）', mbConfirmation, MB_YESNO) = IDNO then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  if (not IsWebView2Installed) and (not WizardSilent) then
+  begin
+    if MsgBox('未检测到 Microsoft Edge WebView2 运行时（Win10 老版本需补装后才能显示 Tauri 界面）。'#13#10#13#10'是否仍继续安装？（omip 启动时也将再次尝试引导补装）', mbConfirmation, MB_YESNO) = IDNO then
+      Result := False;
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if Assigned(GpuPage) and (PageID = GpuPage.ID) and IsUpgradeInstall then
+    Result := True;
+end;
 
 // --- WMI 读取本机显卡名称 -------------------------------------------------
 function GetVideoControllerNames: string;
@@ -215,10 +420,47 @@ var
   Names: string;
   Profile: string;
   Info: string;
+  DetectMsg: string;
+  NoticeTop: Integer;
+  NoticeHeight: Integer;
   W: Integer;
   RadioH: Integer;
   LabelH: Integer;
 begin
+  if not HasExplicitDirParam then
+  begin
+    if DetectedExisting then
+    begin
+      WizardForm.DirEdit.Text := DetectedDir;
+      if IsSameVersionInstall then
+        DetectMsg := '已检测到同版本 omip ' + FormatVersionLabel(DetectedVersion) + ' 位于：' + DetectedDir + #13#10'已自动将安装路径修改为该位置（重新安装不会清除您的用户数据、已下载模型与 CUDA 环境）。'
+      else
+        DetectMsg := '已检测到 omip ' + FormatVersionLabel(DetectedVersion) + ' 位于：' + DetectedDir + #13#10'已自动将安装路径修改为该位置（覆盖安装不会清除您的用户数据、已下载模型与 CUDA 环境）。';
+
+      WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 + DetectMsg;
+
+      NoticeTop := WizardForm.DirEdit.Top + WizardForm.DirEdit.Height + ScaleY(12);
+      NoticeHeight := WizardForm.DiskSpaceLabel.Top - NoticeTop - ScaleY(8);
+      if NoticeHeight < ScaleY(44) then
+        NoticeHeight := ScaleY(44);
+
+      DirDetectNotice := TNewStaticText.Create(WizardForm);
+      DirDetectNotice.Parent := WizardForm.DirEdit.Parent;
+      DirDetectNotice.Left := WizardForm.DirEdit.Left;
+      DirDetectNotice.Top := NoticeTop;
+      DirDetectNotice.Width := WizardForm.SelectDirPage.Width - WizardForm.DirEdit.Left - ScaleX(12);
+      DirDetectNotice.Height := NoticeHeight;
+      DirDetectNotice.WordWrap := True;
+      DirDetectNotice.Font.Style := [fsBold];
+      DirDetectNotice.Font.Color := $00B85C00;
+      DirDetectNotice.Caption := DetectMsg;
+    end
+    else
+    begin
+      WizardForm.DirEdit.Text := ExpandConstant('{localappdata}\Programs\omip');
+    end;
+  end;
+
   Names := GetVideoControllerNames();
   Profile := DetectProfile(Names);
 
@@ -327,7 +569,7 @@ begin
   rCn.Top := ScaleY(32);
   rCn.Width := MirrorPanel.Width - ScaleX(44);
   rCn.Height := RadioH;
-  rCn.Caption := '国内加速镜像（推荐，清华 PyPI + 南京大学 PyTorch Wheels）';
+  rCn.Caption := '国内加速镜像（推荐，阿里云/清华多源容灾 + 南京大学 PyTorch Wheels）';
   rCn.Checked := True;
 
   rOfficial := TNewRadioButton.Create(GpuPage);
