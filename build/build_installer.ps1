@@ -1,4 +1,4 @@
-﻿# omip v1.0.0 安装包构建脚本（Vite 前端 + Tauri 2 Rust 宿主 + Inno Setup 6）
+﻿# omip v1.0.1 安装包构建脚本（Vite 前端 + Tauri 2 Rust 宿主 + Inno Setup 6）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File build\build_installer.ps1
@@ -13,7 +13,7 @@
 
 param(
     [string]$UvPath = "",
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [string]$DownloadBaseUrl = "https://github.com/licawaca/omip/releases/download",
     [string]$SigningKeyPath = "",
     [string]$ReleaseNotes = "",

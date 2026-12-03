@@ -188,11 +188,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="flex items-center gap-3 shrink-0">
         <div
           className="flex items-center gap-2 pr-1 cursor-default"
-          title={`omip v${systemInfo?.version ?? "1.0.0"}`}
+          title={`omip v${systemInfo?.version ?? "1.0.1"}`}
         >
           <BrandWordmark compact />
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-[4px] border border-line bg-canvas text-ink-disabled pointer-events-none">
-            v{systemInfo?.version ?? "1.0.0"}
+            v{systemInfo?.version ?? "1.0.1"}
           </span>
         </div>
 

@@ -344,8 +344,14 @@ def fuse_piano_projects(
     *,
     match_tol_sec: float = 0.045,
     weak_snr_threshold_db: float = 8.0,
+    aria_led: bool | None = None,
 ) -> MidiProject:
-    """极精共识融合纯函数入口（可直接单测）。"""
+    """极精共识融合纯函数入口（可直接单测）。
+
+    ``aria_led``：非钢琴独奏（管弦乐 / 多乐器）素材上 Transkun 与 ByteDance 只能转出很少音符，
+    共识投票会把 Aria-AMT 独有的真实音符误删（表现为漏音 / 和声残缺）。为 ``True`` 时对 Aria 单模型候选放宽准入；
+    ``None`` 时按各模型音符规模自动判定。
+    """
     if not model_projects:
         return MidiProject(tracks=[MidiTrack(name="Acoustic Grand Piano", source="ensemble_pro")])
 
@@ -466,6 +472,17 @@ def fuse_piano_projects(
 
     # 3) 对单模型候选：最低力度 + 八度/高次泛音鬼影抑制 + 基频相对能量 + 起音跃升 + 基频硬门槛 SNR
     is_three_model = len(model_projects) >= 3
+    if aria_led is None:
+        others = sorted(total_by_model[k] for k in total_by_model if k != "aria_amt")
+        aria_n = total_by_model.get("aria_amt", 0)
+        aria_led = bool(
+            is_three_model
+            and others
+            and aria_n >= 400
+            and aria_n >= 1.6 * max(1, others[len(others) // 2])
+        )
+        if aria_led:
+            log.info("Ensemble Pro 检测到非钢琴独奏素材（Aria %d 音符 vs 其他模型中位 %d），启用 Aria 主导融合", aria_n, others[len(others) // 2])
     min_single_dur = 0.022
     kept_singles: list[MidiNote] = []
     for mk, cand in single_candidates:
@@ -545,7 +562,9 @@ def fuse_piano_projects(
                 + (3.0 if (is_three_model and mk == "aria_amt") else 0.0)
             )
             if is_three_model:
-                if near_same_confirmed:
+                if aria_led and mk == "aria_amt":
+                    ok = snr_db >= max(2.0, eff_thresh - 6.0) and rel_e >= 0.08
+                elif near_same_confirmed:
                     ok = jump_ratio >= 2.0 and rel_e >= 0.20 and snr_db >= eff_thresh + 4.0
                 else:
                     min_jump = 1.65 if mk == "aria_amt" else 1.45

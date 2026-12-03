@@ -1,6 +1,6 @@
 [package]
 name = "omip"
-version = "1.0.0"
+version = "1.0.1"
 description = "omip — AI 音频转 MIDI 桌面工作台"
 authors = ["omip"]
 edition = "2021"

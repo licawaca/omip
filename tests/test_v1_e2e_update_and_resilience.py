@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
 
+from midi_ai.config import APP_VERSION
 from midi_ai.core.model_download import ModelDownloadError
 from midi_ai.core.updater import (
     UpdaterError,
@@ -172,7 +173,7 @@ def test_lossless_upgrade_install_sandbox() -> None:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, 0, winreg.KEY_READ) as k:
             reg_ver, _ = winreg.QueryValueEx(k, "DisplayVersion")
             reg_loc, _ = winreg.QueryValueEx(k, "InstallLocation")
-        assert str(reg_ver) == "1.0.0", f"覆盖安装后注册表 DisplayVersion 异常: {reg_ver}"
+        assert str(reg_ver) == APP_VERSION, f"覆盖安装后注册表 DisplayVersion 异常: {reg_ver}"
         assert pathlib.Path(str(reg_loc)).resolve() == sandbox.resolve(), (
             f"未自动沿用注册表路径: {reg_loc} vs {sandbox}"
         )
@@ -362,7 +363,7 @@ def test_backend_kill_and_restart_resilience() -> None:
         # 1. 验证首次后端健康与鉴权
         with urllib.request.urlopen(f"http://127.0.0.1:{port1}/api/health", timeout=5) as r:
             health = json.loads(r.read().decode("utf-8"))
-            assert health.get("ok") is True and health.get("version") == "1.0.0"
+            assert health.get("ok") is True and health.get("version") == APP_VERSION
 
         req_unauth = urllib.request.Request(f"http://127.0.0.1:{port1}/api/system/info")
         try:
@@ -377,7 +378,7 @@ def test_backend_kill_and_restart_resilience() -> None:
         )
         with urllib.request.urlopen(req_auth, timeout=5) as r:
             info = json.loads(r.read().decode("utf-8"))
-            assert info.get("version") == "1.0.0"
+            assert info.get("version") == APP_VERSION
 
         asyncio.run(_ws_auth_check(port1, tok1))
 

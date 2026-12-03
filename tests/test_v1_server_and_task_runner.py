@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from midi_ai import config as _config  # noqa: E402
 from midi_ai.core.task_runner import TaskRunner, TaskState  # noqa: E402
 from midi_ai.server import create_app  # noqa: E402
 
@@ -54,7 +55,7 @@ def main() -> None:
 
     # /api/health 无需 Token
     r_health = client.get("/api/health")
-    assert r_health.status_code == 200 and r_health.json()["version"] == "1.0.0"
+    assert r_health.status_code == 200 and r_health.json()["version"] == _config.APP_VERSION
 
     # 未带 Token 被拦截 401
     assert client.get("/api/settings").status_code == 401

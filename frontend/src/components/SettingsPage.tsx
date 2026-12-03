@@ -280,7 +280,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <h2 className="text-[15px] font-semibold text-ink-primary">软件版本与自动更新</h2>
               </div>
               <Badge tone="primary" className="font-mono">
-                当前版本 v{systemInfo?.version ?? "1.0.0"}
+                当前版本 v{systemInfo?.version ?? "1.0.1"}
               </Badge>
             </div>
 

@@ -16,7 +16,7 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室 (Audio to
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[下载安装包 (v1.0.0)](https://github.com/licawaca/omip/releases/download/v1.0.0/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
+[下载安装包 (v1.0.1)](https://github.com/licawaca/omip/releases/download/v1.0.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
 
 </div>
 
@@ -25,6 +25,8 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室 (Audio to
 omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与音源分离桌面工作室，支持将 MP3 / WAV / FLAC / M4A / OGG 等常见音频高质量转写为标准 MIDI，并拆分为独立分轨音频：导入音频 -> 按需直转或音源分离 -> 钢琴/多乐器转写 -> 钢琴卷帘预览（含 CC64 延音踏板）与分轨波形试听 -> 混音导出标准 MIDI / 多格式分轨。
 
 `v1.0.0` 已升级为 **Tauri 2（Rust）+ React 19 / TypeScript + 独立 Python FastAPI AI 后端** 架构：UI 渲染与 PyTorch 推理进程彻底隔离，配备 **BS-RoFormer 6 轨/4 轨旗舰分离**与 **Ensemble Pro 三模型共识融合 / MuScriptor Medium / Aria-AMT / Transkun 2.0 / ByteDance High-Res** 转写矩阵；无独显或老驱动环境自动无感回退至 CPU，使用内置 **Transkun 2.0** 即可运行。
+
+`v1.0.1` 修复 Ensemble Pro 在管弦乐 / 多乐器素材上的漏音：当 Aria-AMT 音符规模显著高于 Transkun 与 ByteDance（>= 400 个且 >= 其他模型中位数的 1.6 倍）时自动启用 Aria 主导融合，放宽 Aria 独有音符准入；实测同曲频谱覆盖率 45% -> 52%，准确率基本不变，钢琴独奏曲行为不变。
 
 > 仓库仅包含源码、图标矢量图与内置软波表音色库，**不包含模型权重、PyTorch / CUDA 运行库和 FFmpeg**。  
 > 安装向导会按本机显卡档位自动配置匹配依赖；模型权重可在软件「模型中心」按需下载后离线运行。

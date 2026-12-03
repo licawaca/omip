@@ -206,7 +206,7 @@ def test_muscriptor_connectivity(
             url,
             headers={
                 "Authorization": f"Bearer {eff_token}",
-                "User-Agent": "omip/1.0.0",
+                "User-Agent": "omip/1.0.1",
             },
         )
         try:
