@@ -19,7 +19,7 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室（Audio t
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[下载安装包 (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.1 更新内容](#v111-更新内容) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
+[下载安装包 (v1.1.2)](https://github.com/licawaca/omip/releases/download/v1.1.2/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.2 更新内容](#v112-更新内容) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
 
 </div>
 
@@ -32,7 +32,14 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室（Audio t
 
 ---
 
-## v1.1.1 更新内容
+## v1.1.2 更新内容
+
+- **「检查更新」不再被 GitHub 限流卡死**：当 `api.github.com` 匿名配额用尽（HTTP 403）时，自动改用 `releases/latest` 跳转解析最新标签、直取发布资产中的 `latest.json`，并保留代理镜像回退；三条路径全部失败才报错，不再让 60 次/小时的匿名额度决定软件能否更新。
+- **断网也有可信结论**：最近一次验签通过的清单会缓存 7 天，网络完全不可用时回退该缓存，并在界面上明确标注「离线清单」，不再只甩一句 `Failed to fetch`。
+- **失败原因直给用户**：后端 `UpdaterError` 统一转为 503 + 可读 detail（如「HTTP 403（GitHub API 匿名配额用尽 / 触发限流）」），未捕获异常返回的 500 响应补齐 CORS 头，前端也不再重复读取响应体、不再把网络层异常吞成 `Failed to fetch`。
+- **回归测试**：`tests/test_v1_updater.py` 新增配额耗尽回退、缓存回退、缓存过期拦截与诊断文案断言。
+
+## v1.1.1 版本亮点回顾
 
 - **钢琴卷帘缩放滑轨与颜色图例**：
   - 工具栏新增**横向缩放滑轨**，以播放头（或视口中心）为锚点无级放大 1x → 最大倍率，拖动即缩放，原有的 Ctrl+滚轮高倍缩放同样保留；
@@ -73,7 +80,7 @@ Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室（Audio t
 
 ### 安装步骤
 
-1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（v1.1.1，约 32.1 MB）。  
+1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（v1.1.2，约 32.1 MB）。  
    安装包仅包含程序源码、`omip.exe` 原生宿主、内置 `uv.exe` 与 `MuseScore_General.sf3` 音色库，不含 PyTorch / CUDA 与模型权重。
 2. 双击运行安装向导（支持简体中文 / English / 繁體中文 / 日本語 / Русский 选择）：
    - 首次安装默认路径为 `%LOCALAPPDATA%\Programs\omip`（无需管理员权限，可自定义）；若本机已安装旧版或同版，向导自动带出原安装目录并执行无损覆盖。

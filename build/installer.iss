@@ -12,7 +12,7 @@
 ; =============================================================================
 
 #define MyAppName "omip"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.1.2"
 #define MyAppPublisher "omip"
 ; ISPP 会把单花括号当作常量引用展开，字面花括号必须双写
 #define AppGuid "{{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}}"

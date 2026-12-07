@@ -607,6 +607,10 @@ export interface UpdateCheckResult {
   sha256: string;
   notes: string;
   signature_valid: boolean;
+  /** 是否为本地缓存清单（所有网络源均失败时的回退结果） */
+  from_cache?: boolean;
+  /** 命中的更新源标签：configured / release-asset / cache … */
+  source?: string;
 }
 
 export interface UpdatePrepareResult {

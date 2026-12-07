@@ -446,12 +446,22 @@ def create_app(
     )
 
     @app.exception_handler(Exception)
-    async def _safe_exc_handler(_req: Request, exc: Exception) -> JSONResponse:
+    async def _safe_exc_handler(req: Request, exc: Exception) -> JSONResponse:
         log.error("后端接口异常：%s", mask_secret(str(exc)), exc_info=True)
-        return JSONResponse(
+        resp = JSONResponse(
             status_code=500,
             content={"detail": mask_secret(f"{type(exc).__name__}: {exc}")},
         )
+        # 未捕获异常由 ServerErrorMiddleware 处理，位置在 CORSMiddleware 之外，
+        # 不会自动带上跨域头；缺了它 WebView 侧 fetch 只会看到 "Failed to fetch"
+        # 而看不到真实 detail，这里手动补齐允许来源的 CORS 响应头。
+        origin = (req.headers.get("origin") or "").strip()
+        if origin and origin in ALLOWED_CORS_ORIGINS:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Credentials"] = "true"
+            resp.headers["Access-Control-Expose-Headers"] = "Content-Range, Accept-Ranges, Content-Length"
+            resp.headers["Vary"] = "Origin"
+        return resp
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

@@ -19,7 +19,7 @@ Local Windows Desktop Studio for Audio-to-MIDI, Stem Separation, and Piano Trans
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[Download Installer (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [What's New in v1.1.1](#whats-new-in-v111) · [Installation](#installation) · [Models](#models) · [FAQ](#faq) · [Developer Guide](#developer-guide) · [License](#license)
+[Download Installer (v1.1.2)](https://github.com/licawaca/omip/releases/download/v1.1.2/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [What's New in v1.1.2](#whats-new-in-v112) · [Installation](#installation) · [Models](#models) · [FAQ](#faq) · [Developer Guide](#developer-guide) · [License](#license)
 
 </div>
 
@@ -32,7 +32,14 @@ Local Windows Desktop Studio for Audio-to-MIDI, Stem Separation, and Piano Trans
 
 ---
 
-## What's New in v1.1.1
+## What's New in v1.1.2
+
+- **Update check no longer dies on GitHub rate limits**: when the anonymous `api.github.com` quota is exhausted (HTTP 403), omip resolves the latest tag through the `releases/latest` redirect and pulls `latest.json` straight from the release assets, keeping the proxy mirror as a further fallback - it only reports an error when all three paths fail.
+- **A trustworthy verdict even offline**: the last signature-verified manifest is cached for 7 days, so a fully offline machine falls back to it and the UI labels the result as an offline manifest instead of flashing a bare `Failed to fetch`.
+- **Readable failure reasons**: `UpdaterError` is mapped to HTTP 503 with an actionable detail (for example "HTTP 403 (GitHub API anonymous quota exhausted / rate limited)"), uncaught-exception 500 responses now carry CORS headers, and the frontend reads the body once and no longer collapses network-layer errors into `Failed to fetch`.
+- **Regression tests**: `tests/test_v1_updater.py` now covers quota-exhausted fallback, cache fallback, cache expiry rejection and the diagnostic wording.
+
+## v1.1.1 Feature Highlights
 
 - **Piano-Roll Zoom Slider & Color Legend**:
   - A new **horizontal zoom slider** in the roll toolbar zooms continuously from 1x to the maximum around the playhead (or viewport centre), while the existing Ctrl+wheel deep zoom still works;
@@ -73,7 +80,7 @@ Regression coverage added for stale `hand_render_mode="right"` session restore, 
 
 ### Setup Steps
 
-1. Download **`omip_Setup.exe`** (`v1.1.1`, ~32.1 MB) from [Releases](https://github.com/licawaca/omip/releases/latest).
+1. Download **`omip_Setup.exe`** (`v1.1.2`, ~32.1 MB) from [Releases](https://github.com/licawaca/omip/releases/latest).
 2. Run the installer and pick your preferred language (**简体中文 / English / 繁體中文 / 日本語 / Русский**):
    - Default install path is `%LOCALAPPDATA%\Programs\omip` (no admin rights required). Existing installations are detected via registry for lossless in-place upgrades.
    - The wizard inspects your GPU and Windows version to pre-select a PyTorch profile (editable):

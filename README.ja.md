@@ -19,7 +19,7 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[インストーラーをダウンロード (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.1 の更新内容](#v111-の更新内容) · [インストール](#インストール) · [モデル一覧](#モデル一覧) · [よくある質問](#よくある質問) · [開発者向け](#開発者向け) · [ライセンス](#ライセンス)
+[インストーラーをダウンロード (v1.1.2)](https://github.com/licawaca/omip/releases/download/v1.1.2/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.2 の更新内容](#v112-の更新内容) · [インストール](#インストール) · [モデル一覧](#モデル一覧) · [よくある質問](#よくある質問) · [開発者向け](#開発者向け) · [ライセンス](#ライセンス)
 
 </div>
 
@@ -32,7 +32,14 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 
 ---
 
-## v1.1.1 の更新内容
+## v1.1.2 の更新内容
+
+- **「アップデートを確認」が GitHub のレート制限で止まらない**：`api.github.com` の匿名クォータを使い切った場合（HTTP 403）、`releases/latest` のリダイレクトから最新タグを解決してリリースアセットの `latest.json` を直接取得し、プロキシミラーへのフォールバックも維持します。3 経路すべて失敗したときだけエラーを返します。
+- **オフラインでも信頼できる結論**：最後に署名検証を通過したマニフェストを 7 日間キャッシュし、ネットワークが完全に使えない場合はそのキャッシュへフォールバックして「オフラインのマニフェスト」と明示します。`Failed to fetch` の一行だけで終わることはありません。
+- **失敗理由をそのまま表示**：`UpdaterError` は 503 + 読みやすい detail（例：「HTTP 403（GitHub API の匿名クォータ枯渇 / レート制限）」）に変換し、未捕捉例外の 500 レスポンスにも CORS ヘッダーを付与します。フロントエンドはレスポンスを二重に読まず、ネットワーク層の例外を `Failed to fetch` に潰しません。
+- **回帰テスト**：`tests/test_v1_updater.py` にクォータ枯渇時のフォールバック、キャッシュフォールバック、キャッシュ期限切れの拒否、診断文言のアサーションを追加。
+
+## v1.1.1 の主な機能ハイライト
 
 - **ピアノロールのズームスライダーと配色凡例**：
   - ツールバーに**横方向ズームスライダー**を追加。再生ヘッド（または表示中心）を基準に 1x〜最大倍率まで無段階で拡大でき、従来の Ctrl+ホイール拡大も併用できます。
@@ -70,7 +77,7 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 
 ## インストール
 
-1. [Releases](https://github.com/licawaca/omip/releases/latest) から **`omip_Setup.exe`**（v1.1.1、約 32.1 MB）をダウンロードします。
+1. [Releases](https://github.com/licawaca/omip/releases/latest) から **`omip_Setup.exe`**（v1.1.2、約 32.1 MB）をダウンロードします。
 2. インストーラーを起動し、言語（简体中文 / English / 繁體中文 / 日本語 / Русский）を選択します（標準パス `%LOCALAPPDATA%\Programs\omip`、管理者権限不要・上書き更新対応）。
 
 | ハードウェア / OS 条件 | 自動選択プロファイル | 備考 |

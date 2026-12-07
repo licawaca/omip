@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import json
 import pathlib
 import struct
 import sys
 import tempfile
+import time
+import urllib.error
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
@@ -153,6 +156,72 @@ def main() -> None:
             out_path = download_and_verify_update(info_dl, dest_dir=td2_p / "out")
             assert out_path.is_file() and sha256_file(out_path) == src_sha
             assert len(dl_seen) >= 2 and dl_seen[1].endswith(raw_dl_url)
+
+    # 7. check_for_updates：GitHub API 403（匿名配额用尽）时回退到 releases/latest 标签直取清单
+    api_url = "https://api.github.com/repos/licawaca/omip/releases/latest"
+    asset_url = "https://github.com/licawaca/omip/releases/download/v1.0.1/latest.json"
+    probe: list[str] = []
+
+    def _fake_fetch_403(url: str, timeout: int = 12) -> dict:
+        probe.append(url)
+        if url == api_url:
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", None, None)
+        if url.endswith("/latest.json"):
+            return manifest
+        raise AssertionError(f"未预期的源：{url}")
+
+    with tempfile.TemporaryDirectory(prefix="omip_upd_cache_") as cache_td:
+        with (
+            mock.patch.object(upd_mod, "CACHE_DIR", pathlib.Path(cache_td)),
+            mock.patch.object(upd_mod, "_fetch_json", side_effect=_fake_fetch_403),
+            mock.patch.object(upd_mod, "_resolve_latest_tag", return_value="v1.0.1"),
+        ):
+            info_403 = upd_mod.check_for_updates(
+                current_version="1.0.0", source_url=api_url, public_key_b64=pub_b64, timeout=3
+            )
+            assert info_403.latest_version == "1.0.1"
+            assert info_403.from_cache is False
+            assert info_403.source.startswith("release-asset"), info_403.source
+            assert asset_url in probe
+            assert upd_mod._manifest_cache_file().is_file()
+
+            # 8. 全源不可用时回退最近一次验签通过的本地清单
+            def _fake_fetch_down(url: str, timeout: int = 12) -> dict:
+                raise urllib.error.URLError("temporary failure in name resolution")
+
+            with mock.patch.object(upd_mod, "_fetch_json", side_effect=_fake_fetch_down):
+                info_cache = upd_mod.check_for_updates(
+                    current_version="1.0.0", source_url=api_url, public_key_b64=pub_b64, timeout=3
+                )
+            assert info_cache.from_cache is True
+            assert info_cache.source == "cache"
+            assert info_cache.latest_version == "1.0.1"
+            assert info_cache.signature_valid is True
+            assert upd_mod.verify_manifest_signature(info_cache.manifest, public_key_b64=pub_b64)
+
+            # 9. 缓存过期（>7 天）后不再回退，改为给出可读的多源诊断
+            cache_file = upd_mod._manifest_cache_file()
+            stale = json.loads(cache_file.read_text(encoding="utf-8"))
+            stale["cached_at"] = time.time() - upd_mod._MANIFEST_CACHE_MAX_AGE - 3600
+            cache_file.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(upd_mod, "_fetch_json", side_effect=_fake_fetch_down):
+                try:
+                    upd_mod.check_for_updates(
+                        current_version="1.0.0", source_url=api_url, public_key_b64=pub_b64, timeout=3
+                    )
+                except upd_mod.UpdaterError as exc:
+                    assert "无法获取更新信息" in str(exc), exc
+                    assert "网络不可达" in str(exc), exc
+                else:
+                    raise AssertionError("过期缓存不应被用于更新检查")
+
+            # 10. 限流与断网的诊断文案
+            assert "配额" in upd_mod._describe_fetch_error(
+                urllib.error.HTTPError(api_url, 403, "forbidden", None, None)
+            )
+            assert "网络不可达" in upd_mod._describe_fetch_error(urllib.error.URLError("timed out"))
+            assert upd_mod._github_slug(api_url) == "licawaca/omip"
+            assert upd_mod._github_slug("https://example.com/latest.json") is None
 
     print("PASS test_v1_updater")
 

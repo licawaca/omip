@@ -17,7 +17,9 @@ import pathlib
 import re
 import struct
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -39,6 +41,12 @@ _DEFAULT_GH_PROXY_PREFIXES = (
     "https://ghfast.top/",
 )
 
+# 更新器请求 UA（同时用于 GitHub API、网页跳转解析与代理源）
+_USER_AGENT = "omip-updater/1.1.2"
+
+# 网络全部失败时可回退使用最近一次验签通过的清单（秒）
+_MANIFEST_CACHE_MAX_AGE = 7 * 24 * 3600
+
 
 class UpdaterError(RuntimeError):
     """更新检查、验签或安装包校验失败。"""
@@ -54,6 +62,8 @@ class UpdateInfo:
     notes: str
     signature_valid: bool
     manifest: dict[str, Any]
+    from_cache: bool = False
+    source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +74,8 @@ class UpdateInfo:
             "sha256": self.sha256,
             "notes": self.notes,
             "signature_valid": self.signature_valid,
+            "from_cache": self.from_cache,
+            "source": self.source,
         }
 
 
@@ -190,7 +202,7 @@ def _fetch_json(url: str, timeout: int = 12) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "omip-updater/1.1.1",
+            "User-Agent": _USER_AGENT,
             "Accept": "application/json",
         },
     )
@@ -200,6 +212,107 @@ def _fetch_json(url: str, timeout: int = 12) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise UpdaterError("更新清单格式无效（非 JSON 对象）")
     return data
+
+
+def _github_slug(source_url: str) -> str | None:
+    """从 API / 网页源地址推断 ``owner/repo``。"""
+    patterns = (
+        r"https://api\.github\.com/repos/([^/]+)/([^/]+)/releases(?:/.*)?$",
+        r"https://github\.com/([^/]+)/([^/]+)/releases(?:/.*)?$",
+    )
+    raw = (source_url or "").strip()
+    for pat in patterns:
+        m = re.match(pat, raw, re.IGNORECASE)
+        if m:
+            return f"{m.group(1)}/{m.group(2)}"
+    return None
+
+
+def _resolve_latest_tag(slug: str, timeout: int = 12) -> str | None:
+    """通过 ``/releases/latest`` 的 302 跳转解析最新标签。
+
+    GitHub 对网页跳转不做匿名 API 配额限制，因此在 API 源被限流（403）
+    时这条路径仍可用；标签只用于拼出 ``latest.json`` 资产地址，
+    清单本身依旧强制 Ed25519 验签，篡改标签不会造成信任问题。
+    """
+    url = f"https://github.com/{slug}/releases/latest"
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": _USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("解析最新标签失败 %s：%s", url, exc)
+        return None
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url or "")
+    if not m:
+        return None
+    return urllib.parse.unquote(m.group(1))
+
+
+def _github_release_manifest_urls(source_url: str, timeout: int = 12) -> list[str]:
+    """返回按标签直取 ``latest.json`` 的候选地址（含镜像前缀）。"""
+    slug = _github_slug(source_url)
+    if not slug:
+        return []
+    tag = _resolve_latest_tag(slug, timeout=timeout)
+    if not tag:
+        return []
+    base = f"https://github.com/{slug}/releases/download/{tag}/latest.json"
+    urls = [base]
+    for prefix in _DEFAULT_GH_PROXY_PREFIXES:
+        if prefix:
+            urls.append(prefix + base)
+    return urls
+
+
+def _manifest_cache_file() -> pathlib.Path:
+    return CACHE_DIR / "updater" / "last_manifest.json"
+
+
+def _cache_manifest(manifest: dict[str, Any]) -> None:
+    try:
+        path = _manifest_cache_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"cached_at": time.time(), "manifest": manifest}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError as exc:  # noqa: BLE001
+        log.debug("写入更新清单缓存失败：%s", exc)
+
+
+def _load_cached_manifest(
+    max_age: float = _MANIFEST_CACHE_MAX_AGE,
+) -> tuple[dict[str, Any], float] | None:
+    """读取最近一次验签通过的清单，返回 ``(manifest, age_seconds)``。"""
+    try:
+        raw = json.loads(_manifest_cache_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    manifest = raw.get("manifest")
+    cached_at = float(raw.get("cached_at") or 0)
+    if not isinstance(manifest, dict) or not cached_at:
+        return None
+    age = time.time() - cached_at
+    if age < 0 or age > max_age:
+        return None
+    return manifest, age
+
+
+def _describe_fetch_error(exc: Exception) -> str:
+    """把 urllib 异常翻译成用户能看懂的一行诊断。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        if code in (403, 429):
+            return f"HTTP {code}（GitHub API 匿名配额用尽 / 触发限流）"
+        if code == 404:
+            return "HTTP 404（源地址不存在）"
+        return f"HTTP {code}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"网络不可达（{exc.reason}）"
+    if isinstance(exc, TimeoutError):
+        return "请求超时"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _extract_manifest_from_release(
@@ -233,6 +346,23 @@ def _extract_manifest_from_release(
     raise UpdaterError("发布信息中未找到带签名的 latest.json 清单")
 
 
+def _update_candidates(base_url: str, timeout: int) -> list[tuple[str, str]]:
+    """构造按优先级排序的 ``(来源标签, URL)`` 候选列表。
+
+    顺序：配置源（可带镜像） → ``/releases/latest`` 网页跳转解析出的标签直取
+    ``latest.json``（不占 API 配额） → 镜像上的同一地址。
+    """
+    candidates: list[tuple[str, str]] = [("configured", base_url)]
+    if base_url.startswith("https://api.github.com/") or base_url.startswith("https://github.com/"):
+        for prefix in _DEFAULT_GH_PROXY_PREFIXES:
+            if prefix:
+                candidates.append(("configured-mirror", prefix + base_url))
+        for url in _github_release_manifest_urls(base_url, timeout=timeout):
+            label = "release-asset-mirror" if url.startswith("https://ghfast.top/") else "release-asset"
+            candidates.append((label, url))
+    return candidates
+
+
 def check_for_updates(
     *,
     current_version: str = APP_VERSION,
@@ -240,27 +370,43 @@ def check_for_updates(
     public_key_b64: str | None = None,
     timeout: int = 12,
 ) -> UpdateInfo:
-    """检查远程更新，并强制验证 ``latest.json`` 的 Ed25519 签名。"""
-    base_url = (source_url or update_source_url()).strip()
-    candidates = [base_url]
-    if base_url.startswith("https://api.github.com/") or base_url.startswith("https://github.com/"):
-        for prefix in _DEFAULT_GH_PROXY_PREFIXES:
-            if prefix:
-                candidates.append(prefix + base_url)
+    """检查远程更新，并强制验证 ``latest.json`` 的 Ed25519 签名。
 
-    last_err: Exception | None = None
+    多源策略：GitHub API 匿名配额（60 次/小时，按出口 IP 计）用尽会返回
+    403，此时改用 ``/releases/latest`` 跳转解析标签后直取发布资产；仍失败
+    则回退到最近一次验签通过的本地清单缓存，让「检查更新」在限流或断网
+    时依然给出可信结论。
+    """
+    base_url = (source_url or update_source_url()).strip()
     manifest: dict[str, Any] | None = None
-    for url in candidates:
+    used_source = ""
+    errors: list[str] = []
+
+    for label, url in _update_candidates(base_url, timeout):
         try:
             raw_obj = _fetch_json(url, timeout=timeout)
             manifest = _extract_manifest_from_release(raw_obj, timeout=timeout)
+            used_source = label
+            log.info("更新源命中：%s（%s）", label, url)
             break
         except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            log.debug("更新源查询失败 %s：%s", url, exc)
+            errors.append(f"{label} {_describe_fetch_error(exc)}")
+            log.debug("更新源查询失败 %s（%s）：%s", url, label, exc)
 
+    from_cache = False
     if manifest is None:
-        raise UpdaterError(f"无法获取更新信息：{last_err}")
+        cached = _load_cached_manifest()
+        if cached is None:
+            detail = "；".join(errors) or "无可用更新源"
+            raise UpdaterError(f"无法获取更新信息：{detail}")
+        manifest, age = cached
+        from_cache = True
+        used_source = "cache"
+        log.warning(
+            "所有更新源均失败（%s），回退到 %.1f 小时前的本地清单缓存",
+            "；".join(errors),
+            age / 3600,
+        )
 
     sig_ok = verify_manifest_signature(manifest, public_key_b64=public_key_b64)
     if not sig_ok:
@@ -273,6 +419,9 @@ def check_for_updates(
     if not latest_ver or not dl_url or not sha:
         raise UpdaterError("更新清单缺少 version / url / sha256 必要字段")
 
+    if not from_cache:
+        _cache_manifest(manifest)
+
     available = is_newer_version(latest_ver, current_version)
     return UpdateInfo(
         available=available,
@@ -283,6 +432,8 @@ def check_for_updates(
         notes=notes,
         signature_valid=True,
         manifest=manifest,
+        from_cache=from_cache,
+        source=used_source,
     )
 
 

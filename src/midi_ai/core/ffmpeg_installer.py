@@ -223,7 +223,7 @@ def _fetch_official_checksum(filename: str, timeout: int = 12) -> str | None:
         return None
     for url in FFMPEG_CHECKSUMS_URLS:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "omip/1.1.1 FFmpeg-Installer"})
+            req = urllib.request.Request(url, headers={"User-Agent": "omip/1.1.2 FFmpeg-Installer"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
                 txt = resp.read(256 * 1024).decode("utf-8", "replace")
             for line in txt.splitlines():

@@ -19,7 +19,7 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[下載安裝包 (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.1 更新內容](#v111-更新內容) · [安裝與使用](#安裝與使用) · [模型與下載](#模型與下載) · [常見問題](#常見問題) · [開發者指南](#開發者指南) · [授權條款](#授權條款)
+[下載安裝包 (v1.1.2)](https://github.com/licawaca/omip/releases/download/v1.1.2/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.2 更新內容](#v112-更新內容) · [安裝與使用](#安裝與使用) · [模型與下載](#模型與下載) · [常見問題](#常見問題) · [開發者指南](#開發者指南) · [授權條款](#授權條款)
 
 </div>
 
@@ -32,7 +32,14 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 
 ---
 
-## v1.1.1 更新內容
+## v1.1.2 更新內容
+
+- **「檢查更新」不再被 GitHub 限流卡死**：當 `api.github.com` 匿名配額用盡（HTTP 403）時，自動改用 `releases/latest` 跳轉解析最新標籤、直取發佈資產中的 `latest.json`，並保留代理鏡像回退；三條路徑全部失敗才報錯，不再讓 60 次/小時的匿名額度決定軟體能否更新。
+- **離線也有可信結論**：最近一次驗簽通過的清單會快取 7 天，網路完全不可用時回退該快取，並在介面上明確標註「離線清單」，不再只顯示一句 `Failed to fetch`。
+- **失敗原因直給使用者**：後端 `UpdaterError` 統一轉為 503 + 可讀 detail（例如「HTTP 403（GitHub API 匿名配額用盡 / 觸發限流）」），未捕獲異常返回的 500 回應補齊 CORS 標頭，前端也不再重複讀取回應內容、不再把網路層異常吞成 `Failed to fetch`。
+- **回歸測試**：`tests/test_v1_updater.py` 新增配額耗盡回退、快取回退、快取過期攔截與診斷文案斷言。
+
+## v1.1.1 版本亮點回顧
 
 - **鋼琴捲簾縮放滑軌與顏色圖例**：
   - 工具列新增**橫向縮放滑軌**，以播放頭（或視窗中心）為錨點無段放大 1x → 最大倍率，拖動即縮放，原有 Ctrl+滾輪高倍縮放同樣保留；
@@ -70,7 +77,7 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 
 ## 安裝與使用
 
-1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下載 **`omip_Setup.exe`**（v1.1.1，約 32.1 MB）。
+1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下載 **`omip_Setup.exe`**（v1.1.2，約 32.1 MB）。
 2. 執行安裝精靈（可選 简体中文 / English / 繁體中文 / 日本語 / Русский）：
    - 首次預設安裝於 `%LOCALAPPDATA%\Programs\omip`（免系統管理員權限）；舊版或同版重裝將自動讀取登錄檔路徑進行無損覆蓋。
    - 依系統版本與顯示卡自動預選檔位：

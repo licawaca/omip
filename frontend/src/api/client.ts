@@ -161,23 +161,49 @@ class OmipClient {
       headers.set("Content-Type", "application/json");
     }
 
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers,
-    });
-    if (!resp.ok) {
-      let detail = `HTTP ${resp.status}`;
+    let resp: Response;
+    try {
+      resp = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+      });
+    } catch (err) {
+      // fetch 只在网络层失败时抛 TypeError（CORS 失败也在这里），
+      // 浏览器文案统一是 "Failed to fetch"，对用户毫无信息量。
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      throw new Error(
+        `无法连接本地服务（${path}）：${err instanceof Error ? err.message : String(err)}。` +
+          "请确认 omip 后端仍在运行，或稍后重试。"
+      );
+    }
+
+    // 响应体只能读一次：先取文本，再决定按 JSON 还是纯文本解析，
+    // 避免 JSON 解析失败后 resp.text() 抛 "body already read"。
+    const rawText = await resp.text();
+    let parsed: unknown = undefined;
+    if (rawText) {
       try {
-        const data = (await resp.json()) as { detail?: string; message?: string };
-        detail = data.detail || data.message || detail;
+        parsed = JSON.parse(rawText) as unknown;
       } catch {
-        const txt = await resp.text();
-        if (txt) detail = txt;
+        parsed = undefined;
+      }
+    }
+
+    if (!resp.ok) {
+      const body = (parsed ?? {}) as { detail?: unknown; message?: unknown };
+      const fromBody = body.detail ?? body.message;
+      let detail = `HTTP ${resp.status}`;
+      if (typeof fromBody === "string" && fromBody.trim()) {
+        detail = fromBody;
+      } else if (fromBody !== undefined && fromBody !== null) {
+        detail = JSON.stringify(fromBody);
+      } else if (rawText.trim()) {
+        detail = rawText.trim().slice(0, 400);
       }
       throw new Error(detail);
     }
-    if (resp.status === 204) return undefined as T;
-    return (await resp.json()) as T;
+    if (resp.status === 204 || parsed === undefined) return undefined as T;
+    return parsed as T;
   }
 
   connectWs(

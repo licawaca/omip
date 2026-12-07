@@ -1898,10 +1898,13 @@ export const App: React.FC = () => {
     try {
       const res = await omipClient.checkUpdate();
       setUpdateCheck(res);
+      const cacheNote = res.from_cache
+        ? "（网络不可用，以上为最近一次验签通过的离线清单）"
+        : "";
       if (!res.available) {
         setReadyInstallerPath(null);
         setReadyUpdateVersion(null);
-        setUpdateMsg(`当前已是最新版本 v${res.current_version}`);
+        setUpdateMsg(`当前已是最新版本 v${res.current_version}${cacheNote}`);
       } else {
         try {
           const st = await omipClient.getUpdateStatus();

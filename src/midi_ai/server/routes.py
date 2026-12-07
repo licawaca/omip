@@ -126,6 +126,7 @@ from ..core.separation import (
 from ..core.task_runner import TaskConflict
 from ..core.transcription import TranscribeParams, available_transcribers, get_transcriber
 from ..core.updater import (
+    UpdaterError,
     check_for_updates,
     download_and_verify_update,
     is_dev_git_checkout,
@@ -2617,13 +2618,20 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
     # ── 更新器与优雅关停 ────────────────────────────────────────────────────
     @app.get("/api/updater/check", dependencies=[auth])
     def updater_check() -> dict[str, Any]:
-        info = check_for_updates(current_version=APP_VERSION)
+        try:
+            info = check_for_updates(current_version=APP_VERSION)
+        except UpdaterError as exc:
+            # 503 + 可读 detail：前端据此显示真实原因（限流 / 断网 / 验签失败）
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         state.latest_update_info = info
         return info.to_dict()
 
     @app.post("/api/updater/download", dependencies=[auth])
     def updater_download() -> dict[str, Any]:
-        info = state.latest_update_info or check_for_updates(current_version=APP_VERSION)
+        try:
+            info = state.latest_update_info or check_for_updates(current_version=APP_VERSION)
+        except UpdaterError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         state.latest_update_info = info
         if is_dev_git_checkout():
             raise HTTPException(status_code=409, detail="检测到开发态 .git 仓库，请使用 git pull 更新")
