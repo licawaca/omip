@@ -13,7 +13,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 
-from ..config import CACHE_DIR, LOG_DIR, OUTPUT_DIR
+from ..config import CACHE_DIR, LOG_DIR, OUTPUT_DIR, user_data_dir
 from ..logging_setup import get_logger
 from .in_use import is_registered, snapshot as _in_use_snapshot
 
@@ -41,6 +41,11 @@ CATEGORIES: tuple[CacheCategory, ...] = (
         "分离出的分轨 WAV，可重新分离",
     ),
     CacheCategory(
+        "dereverb", "去混响预处理缓存", "output",
+        ("dereverb/**/*",),
+        "去混响干声中间 WAV，可重新生成",
+    ),
+    CacheCategory(
         "transcription", "转写中间结果", "output",
         ("**/*_raw.mid",),
         "模型原始输出 MIDI，可重新转写",
@@ -54,6 +59,16 @@ CATEGORIES: tuple[CacheCategory, ...] = (
         "logs", "日志文件", "logs",
         ("*.log*",),
         "历史日志（当天正在写入的日志会跳过）",
+    ),
+    CacheCategory(
+        "spectrograms", "雷达声学特征缓存", "cache",
+        ("spectrograms/**/*.json",),
+        "错音/漏音雷达所用的 88 键声学特征缓存，可重新计算",
+    ),
+    CacheCategory(
+        "gguf_checkpoints", "GGUF 断点草稿", "output",
+        ("gguf_checkpoints/**/*.partial.json",),
+        "暂停 GGUF 转写残留的断点草稿",
     ),
 )
 
@@ -226,24 +241,83 @@ def _is_under_any(resolved: str, roots: set[str]) -> bool:
     )
 
 
+def _active_session_protected_paths() -> list[pathlib.Path]:
+    """从持久化会话文件中读取当前工作台曲目的分轨/MIDI/渲染试听产物路径，防止缓存清理误删。"""
+    session_file = user_data_dir() / "session_state.json"
+    if not session_file.is_file():
+        return []
+    try:
+        import json  # noqa: PLC0415
+
+        data = json.loads(session_file.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    raw_songs = data.get("songs")
+    if not isinstance(raw_songs, list):
+        return []
+    out: list[pathlib.Path] = []
+    for item in raw_songs:
+        if not isinstance(item, dict):
+            continue
+        for key in ("rendered_wav_path", "backing_wav_path", "dereverb_wav_path"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                out.append(pathlib.Path(val))
+        by_mode = item.get("rendered_wav_by_mode")
+        if isinstance(by_mode, dict):
+            for val in by_mode.values():
+                sval = str(val or "").strip()
+                if sval:
+                    out.append(pathlib.Path(sval))
+        for key in ("raw_midi_path", "processed_midi_path", "edited_midi_path"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                p = pathlib.Path(val)
+                out.append(p)
+                out.append(p.with_name(p.name + ".meta.json"))
+        for st in item.get("stems") or []:
+            if not isinstance(st, dict):
+                continue
+            sp = str(st.get("path") or "").strip()
+            if sp:
+                out.append(pathlib.Path(sp))
+    return out
+
+
 def clean_cache(
     output_dir: str | pathlib.Path | None = None,
     categories: list[str] | None = None,
     protected_paths: list[str | pathlib.Path] | None = None,
     min_age_seconds: float = 60.0,
+    protect_active_session: bool = True,
 ) -> CleanReport:
     """按白名单清理缓存。
 
+    ``categories`` 传 ``None`` 表示清理全部分类；传空列表 ``[]`` 不清理任何分类。
     ``protected_paths`` 中的文件（正在播放/当前结果）会被跳过；
+    ``protect_active_session=True`` 且操作默认输出目录时还会自动保护 ``session_state.json`` 中记录的活跃工程产物。
     最近 ``min_age_seconds`` 内修改的文件也跳过，避免误删正在写入的缓存。
     """
     report = CleanReport()
-    wanted = set(categories) if categories else None
+    if categories is None:
+        wanted: set[str] | None = None
+    else:
+        wanted = {str(c).strip() for c in categories if str(c).strip()}
+        if not wanted:
+            return report
+
     protected = {
         _norm_resolved(p)
         for p in (protected_paths or [])
         if p
     }
+    is_default_output = (
+        output_dir is None
+        or _norm_resolved(output_dir) == _norm_resolved(OUTPUT_DIR)
+    )
+    if protect_active_session and is_default_output:
+        for p in _active_session_protected_paths():
+            protected.add(_norm_resolved(p))
     active_logs = _active_log_files()
     now = time.time()
 
@@ -290,10 +364,14 @@ def _prune_empty_dirs(
     wanted: set[str] | None = None,
     protected: set[str] | None = None,
 ) -> None:
+    if wanted is not None and not wanted:
+        return
     bases = _base_dirs(output_dir)
     roots: list[pathlib.Path] = []
     if wanted is None or "separation" in wanted:
         roots.append(bases["output"] / "stems")
+    if wanted is None or "dereverb" in wanted:
+        roots.append(bases["output"] / "dereverb")
     if wanted is None or "decode" in wanted:
         roots.append(bases["cache"])
     if wanted is None or "logs" in wanted:

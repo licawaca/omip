@@ -8,48 +8,48 @@
 
 # omip
 
-Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室 (Audio to MIDI / Piano Transcription & Stem Separation)
+Windows 桌面端音频转 MIDI、音源分离与钢琴扒谱工作室（Audio to MIDI / Piano Transcription & Stem Separation）
+
+**简体中文** | [English](README.en.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [Русский](README.ru.md)
 
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0078D6?style=flat-square)](https://github.com/licawaca/omip/releases/latest)
 [![UI](https://img.shields.io/badge/UI-Tauri%202%20%2B%20React%2019-24C8DB?style=flat-square)](https://v2.tauri.app/)
 [![Backend](https://img.shields.io/badge/Backend-FastAPI%20%2B%20PyTorch-3776AB?style=flat-square)](https://www.python.org/)
+[![Languages](https://img.shields.io/badge/Languages-5%20Locales-10B981?style=flat-square)](README.en.md)
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[下载安装包 (v1.0.1)](https://github.com/licawaca/omip/releases/download/v1.0.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
+[下载安装包 (v1.1.0)](https://github.com/licawaca/omip/releases/download/v1.1.0/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.0 新功能](#v110-新增功能与亮点) · [安装与使用](#安装与使用) · [模型与下载](#模型与下载) · [常见问题](#常见问题) · [开发者指南](#开发者指南) · [许可证](#许可证)
 
 </div>
 
 ---
 
-omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与音源分离桌面工作室，支持将 MP3 / WAV / FLAC / M4A / OGG 等常见音频高质量转写为标准 MIDI，并拆分为独立分轨音频：导入音频 -> 按需直转或音源分离 -> 钢琴/多乐器转写 -> 钢琴卷帘预览（含 CC64 延音踏板）与分轨波形试听 -> 混音导出标准 MIDI / 多格式分轨。
-
-`v1.0.0` 已升级为 **Tauri 2（Rust）+ React 19 / TypeScript + 独立 Python FastAPI AI 后端** 架构：UI 渲染与 PyTorch 推理进程彻底隔离，配备 **BS-RoFormer 6 轨/4 轨旗舰分离**与 **Ensemble Pro 三模型共识融合 / MuScriptor Medium / Aria-AMT / Transkun 2.0 / ByteDance High-Res** 转写矩阵；无独显或老驱动环境自动无感回退至 CPU，使用内置 **Transkun 2.0** 即可运行。
-
-`v1.0.1` 修复 Ensemble Pro 在管弦乐 / 多乐器素材上的漏音：当 Aria-AMT 音符规模显著高于 Transkun 与 ByteDance（>= 400 个且 >= 其他模型中位数的 1.6 倍）时自动启用 Aria 主导融合，放宽 Aria 独有音符准入；实测同曲频谱覆盖率 45% -> 52%，准确率基本不变，钢琴独奏曲行为不变。
+**omip** 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与音源分离桌面工作室，支持将 MP3 / WAV / FLAC / M4A / OGG 等常见音频本地高精转写为标准 MIDI 与五线谱（MusicXML），并拆分为独立分轨音频：导入音频 -> AI 声学体检与一键推荐 -> 原曲直转或两阶段超净分轨 -> 多模型融合扒谱与智能局部重扒 -> 同步五线谱 / 钢琴卷帘预览（含 CC64 延音踏板） -> 导出标准 MIDI / MusicXML / 多格式分轨。
 
 > 仓库仅包含源码、图标矢量图与内置软波表音色库，**不包含模型权重、PyTorch / CUDA 运行库和 FFmpeg**。  
 > 安装向导会按本机显卡档位自动配置匹配依赖；模型权重可在软件「模型中心」按需下载后离线运行。
 
-## 主要特性
+---
 
-- **多引擎转写矩阵与分级标识**：
-  - **Ensemble Pro**（S 旗舰 · 默认推荐）：单模型串行融合 Transkun 2.0 + Aria-AMT + ByteDance High-Res（峰值显存 <= 3.5 GB），内置声学局域弱音保护、泛音鬼影抑制与 CC64 踏板多数决融合；已就绪至少 2 个成员即可运行。
-  - **MuScriptor Medium**（S 旗舰 · 约 1.2 GB）：支持条件钢琴及多乐器转写，软件内提供 4 步图文向导与 DPAPI 加密 Token 管理。
-  - **Aria-AMT**（A+ 次旗舰）：双阈值弱音保护与动态游标防截断，适应真实录音、大混响与强弱大幅度动态钢琴曲。
-  - **Transkun 2.0**（A 专业）：随包内置、秒级就绪，支持原生 float32 双声道输入，纯 CPU 即可快速出稿。
-  - **ByteDance High-Res Piano**（B 标准）：纯 PyTorch 内嵌 CRNN 高分辨率钢琴与踏板模型。
-- **双旗舰 BS-RoFormer + Demucs 音源分离**：
-  - 支持 **BS-RoFormer 6 轨（S 旗舰）**（含独立钢琴与吉他轨）、**BS-RoFormer 4 轨（A+ 次旗舰）**、**Demucs `htdemucs_ft`（B 标准）** 与 **Demucs `htdemucs`（C 轻量）**；
-  - 支持多轨独立试听、独奏（S）/ 静音（M）/ 圆点勾选混合试听，以及多格式（WAV / FLAC / MP3 / OGG）单轨或全选导出。
-- **Tauri 2 专业深色工作台与纯净试听链路**：
-  - 深海黑曜石主题支持自由拖拽排序工作区、同步缩放双波形与钢琴卷帘、滚轮上下翻找音域、右键长按左右平铺、BPM 自动侦测与修音微调抽屉；
-  - **CC64 延音踏板全链路保留**：从转写、后处理、MIDI 导出直到预览合成全程保留延音信息；
-  - **2x 过采样纯净软波表与 Web Audio 无爆音传输**：内部 88.2kHz 过采样 + 63 抽头线性相位 FIR 抗混叠抽取消除低音阶梯杂音；播放总线配备 `AudioContext` 限幅器与 `linearRampToValueAtTime` 平滑寻址，消除原曲/MIDI 混音削波与快进/后退爆音；
-  - 支持最小化到系统托盘，避免误触退出中断长任务。
-- **智能覆盖安装与软件内一键静默更新**：
-  - 安装包通过注册表自动识别已有安装路径与版本，同版本可一键无损重装；覆盖/更新时 **100% 保留 `.venv` 运行环境、已下载模型权重、设置与工程数据**；
-  - 内置 **Ed25519 数字签名 + SHA256 + PE 结构头三重校验**的软件内更新器：检查版本 -> 下载更新 -> 二次确认后 `/VERYSILENT` 零向导界面静默升级并自动重启。
+## v1.1.0 新增功能与亮点
+
+- **5 语言全栈原生支持（简中 / English / 繁中 / 日本語 / Русский）**：
+  - 软件 Web 工作台（5 语言 × 735 词条）、Windows 安装向导（按系统语言自动预选并支持切换）、`setup.ps1` 部署脚本以及 Tauri 系统托盘/原生弹窗全部本地化；
+  - 首次交互安装完成后自动将向导选定语言写入初始配置；简体中文环境默认预选国内加速镜像，其余 4 种语言默认预选官方源。
+- **多品牌显卡自动匹配与安全兜底**：
+  - 自动识别 **NVIDIA CUDA**（RTX 50 系 `cu128`、GTX 10/16 与 RTX 20–40 系 `cu124`）、**AMD ROCm（实验性 Beta）**（Windows 11 下的 RX 7000 / 9000 / Radeon 880M / 890M / AI Max）以及 **Intel XPU（实验性 Beta）**（Arc 独显 / Core Ultra 核显）；
+  - 加入 **Windows 11 版本守卫**（Win10 下的 AMD 新卡自动安全归入 `cpu`）与 **安装期自动降级保底**（`rocm`/`xpu` 下载或校验失败时自动重装纯 CPU 版 PyTorch）；运行时每次启动都会实跑矩阵乘 / `rfft` / `stft` 算子探针，异常时无感回退 CPU。
+- **新一代两阶段超净分轨、去混响与大模型转写矩阵**：
+  - **两阶段超净 6 轨分离**：新增 **BS-RoFormer HyperACE v2**（日常默认主力）、**BS-RoFormer Resurrection**（难啃厚混音备选）、**BS-RoFormer Revive 2**（超低人声串音）及 **ViperX 两阶段 6 轨**，并支持 **Mel-Band RoFormer 独立去混响预处理开关**；
+  - **多引擎转写与 1.4B 旗舰模型低显存适配**：新增 **Ensemble Ultra**（四模型融合）与 **MuScriptor Large (1.4B)**（采用 BF16 纯流式加载策略避免大文件 `mmap` 崩溃，峰值显存约 3.5 GB 适配 8 GB 显卡）；升级 **Ensemble Pro**（加入管弦乐/多乐器 Aria 主导融合）；另集成 **Beat This**（节拍/强拍/拍号）、**BTC-ISMIR19**（170 类大词表和弦识别）、**RMVPE** 与 **ADTOF**；
+  - **6 套一键场景预设 + AI 智能诊断 + 校准耗时预估（ETA）**：导入音频后约 1 秒完成轻量声学体检，结合本机硬件给出「硬件适配 / 最高精度」双推荐与预估耗时。
+- **同步五线谱与智能局部重扒工作台**：
+  - **一键选最近红区 + 局部重扒**：自动定位离播放进度线最近的存疑红区并推荐对应区域更合适的重扒模型；重扒完成后时间轴上方生成**淡黄色修复标记**，点击即可一键撤回、`Ctrl+Y` 恢复重扒，鼠标悬停高亮新音符（设置中支持开启常亮显示）；
+  - **同步五线谱视图与单排紧凑工具栏**：五线谱随播放进度同步走带，支持 **MusicXML 乐谱导出**、61 键游戏适配、全链路 **CC64 延音踏板**保留与 2x 过采样软波表无爆音混音试听、智能空格键暂停/播放控制。
+- **Tauri 2 轻量化桌面架构与签名无损更新**：
+  - 彻底移除旧版 PySide6/Qt GUI（大幅精简安装依赖），采用 **Tauri 2（Rust）+ React 19 + 独立 Python 3.12 FastAPI 后端**（Windows Job Object 托管子进程与内核级显存释放）；
+  - 内置 **Ed25519 数字签名 + SHA256 + PE 结构头三重校验**的一键静默更新，覆盖安装 100% 保留 `.venv` 运行环境、已下载模型权重、设置与工程数据。
 
 ---
 
@@ -57,137 +57,145 @@ omip 是一个运行于 Windows 10 / 11（64 位）本地的音频转 MIDI 与�
 
 ### 安装步骤
 
-1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（约 31.6 MB）。  
+1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下载 **`omip_Setup.exe`**（v1.1.0，约 32.1 MB）。  
    安装包仅包含程序源码、`omip.exe` 原生宿主、内置 `uv.exe` 与 `MuseScore_General.sf3` 音色库，不含 PyTorch / CUDA 与模型权重。
-2. 双击运行安装向导：
-   - 首次安装默认路径为 `%LOCALAPPDATA%\Programs\omip`（无需管理员权限，可自定义）；若本机已安装旧版/同版，向导自动带出原安装目录并执行无损覆盖。
-   - 向导通过 WMI 读取本机显卡型号并自动预选 PyTorch 运行档位（可手动改选）：
+2. 双击运行安装向导（支持简体中文 / English / 繁體中文 / 日本語 / Русский 选择）：
+   - 首次安装默认路径为 `%LOCALAPPDATA%\Programs\omip`（无需管理员权限，可自定义）；若本机已安装旧版或同版，向导自动带出原安装目录并执行无损覆盖。
+   - 向导自动检测本机显卡与系统版本并预选 PyTorch 运行档位（可手动改选）：
 
-     | 硬件 | 推荐档位 |
-     | --- | --- |
-     | RTX 50 系（Blackwell） | `cu128` |
-     | GTX 10 / 16 系、RTX 20 ~ 40 系 | `cu124` |
-     | AMD / Intel 核显 / 无独显 | `cpu` |
+     | 硬件与系统条件 | 自动匹配档位 | 说明 |
+     | --- | --- | --- |
+     | NVIDIA RTX 50 系（Blackwell） | `cu128` | PyTorch CUDA 12.8 |
+     | NVIDIA GTX 10 / 16 系、RTX 20 ~ 40 系 | `cu124` | PyTorch CUDA 12.4 |
+     | AMD RX 7000 / 9000、Radeon 880M/890M、AI Max（仅 Windows 11） | `rocm` (**实验性 Beta**) | AMD HIP / ROCm；失败自动降级 CPU |
+     | Intel Arc 独显 / Core Ultra 核显 | `xpu` (**实验性 Beta**) | Intel PyTorch XPU；失败自动降级 CPU |
+     | AMD RX 6000 及更早 / Win10 A 卡 / 老 Intel 核显 / 无独显 | `cpu` | 纯 CPU 通用运行，内置 Transkun 2.0 可用 |
 
-   - 下载源默认「国内加速镜像」（南京大学 PyTorch 镜像优先，官方源兜底），可切换为「官方源」。
-3. 点击「安装」后自动配置独立环境，无需预先安装 Python：
-   - 随包 `bin\uv.exe` 自动准备 Python 3.12 虚拟环境 `.venv`；
-   - 按所选档位增量补齐缺失依赖（PyTorch wheel 使用 `curl` 支持断点续传）；
-   - 结束前自动执行 `bootstrap\check_env.py` 校验全部依赖完整通过。
-4. 安装收尾创建桌面与开始菜单快捷方式 **omip**，以及开始菜单里的「**切换显卡或修复环境**」入口；覆盖安装或更新不会清除任何用户数据。
+   - 简体中文向导默认预选「国内加速镜像」（南京大学等 PyTorch 镜像优先，官方源兜底），其余语言默认预选「官方源」。
+3. 点击「安装」后自动配置独立 Python 3.12 环境（无需预先安装 Python），结束前自动通过 `bootstrap\check_env.py` 校验依赖完整性。
+4. 安装完成后在桌面与开始菜单创建 **omip**，并在开始菜单提供「**切换显卡或修复环境**」快捷入口；覆盖安装或软件内更新均不会清除任何用户数据。
 
 ### 启动自检与硬件兜底
 
-- Tauri 2 桌面宿主 **`omip.exe`** 启动前静默校验 `.venv` 与依赖完整性并维护三把并发互斥锁，通过 Windows Job Object 托管独立 Python AI 后端子进程（退栈或强制取消时内核级释放显存，并支持无感重启重连）。
-- 设备模式设为「自动（优先 CUDA）」时，`src/midi_ai/core/gpu.py` 会实跑 CUDA 矩阵乘与 `torch.fft.rfft` 算子探针；遇到驱动过旧、算子不匹配或显存不足时自动降低分段规格或无感切回 CPU。
+- `omip.exe` 启动前静默核验 `.venv` 与依赖完整性并维护并发互斥锁，通过 Windows Job Object 托管独立 Python AI 后端子进程。
+- `src/midi_ai/core/gpu.py` 在推理前实跑矩阵乘与 `torch.fft.rfft` / `stft` 算子探针；若遇到驱动兼容问题（包含实验性 `rocm`/`xpu` 环境）或显存不足，自动降切片或无感回退至 CPU，避免闪退。
 
 ---
 
 ## 模型与下载
 
-打开顶部「**模型中心**」按需下载权重（支持自定义模型存放目录，下载后可全程离线运行）：
+打开顶部「**模型中心**」按需下载权重（支持自定义模型存放目录，下载后全程离线运行）；分离模型优先魔搭（ModelScope），开源钢琴模型优先国内 HF 镜像与官方源，大文件启用多线程 Range 并发下载与完整性校验。
 
-- **国内源优先 + 多线程并发**：分离模型优先走魔搭社区（ModelScope），开源钢琴旗舰模型优先走国内 HF 镜像（`hf-mirror.com` / `hf-cdn.sufy.com`），官方源兜底；大文件启用 **6 线程 x 2 MB Range 并发下载**、慢源自动切换与完整性校验。
+### 钢琴与多乐器转写引擎
 
-| 模型 | 类别 | 等级 / 显存 | 体积 | 说明 |
+| 模型 | 等级 / 推荐显存 | 体积 | 协议 | 说明 |
 | --- | --- | --- | --- | --- |
-| **Ensemble Pro** | 钢琴转写（三模型融合） | S 旗舰 · 4G+ | 免单独下载 | 串行融合 Transkun 2.0 + Aria-AMT + ByteDance High-Res，综合精度最高 |
-| **MuScriptor Medium** | 钢琴 / 多乐器大模型 | S 旗舰 · 6G+ | 约 1.2 GB | CC BY-NC 4.0（需配置免费 HF Read Token），声学防漏与时序校准表现优秀 |
-| **Aria-AMT** | 钢琴转写（真实录音） | A+ 次旗舰 · 4G+ | 约 426 MB | 百万级真实录音训练，长曲防截断与弱音防误删专项优化 |
-| **Transkun 2.0** | 钢琴转写（极速主力） | A 专业 · 纯 CPU | 约 54 MB | 随包内置点下载秒级就绪，原生 float32 直喂 |
-| **ByteDance High-Res** | 钢琴转写（古典和弦） | B 标准 · 4G+ | 约 165 MB | 纯 PyTorch 内嵌 CRNN 推理，古典复调与踏板稳定 |
-| **BS-RoFormer 6 轨** | 音轨分离（含钢琴） | S 旗舰 · 6G+ | 约 667 MB | 拆出钢琴 / 吉他 / 人声 / 鼓组 / 贝斯 / 其他 6 轨，混奏扒谱首选 |
-| **BS-RoFormer 4 轨** | 音轨分离（超精分离） | A+ 次旗舰 · 6G+ | 约 503 MB | MUSDB18 高精度 4 轨模型，信噪比显著高于传统 Demucs |
-| **Demucs `htdemucs_ft`** | 音轨分离（经典高质） | B 标准 · 6G+ | 约 321 MB | 经典 4 模型集成 4 轨权重，适合对比试听 |
-| **Demucs `htdemucs`** | 音轨分离（轻量兜底） | C 轻量 · 4G / CPU | 约 80 MB | 省空间轻量 4 轨模型，适合低配或快速试听 |
+| **Ensemble Ultra** | S 旗舰 · 6G+ | 复用成员模型 | 组合引擎 | 四模型共识融合，兼顾多乐器织体与细节密度 |
+| **Ensemble Pro** | S 旗舰 · 4G+ | 复用成员模型 | 组合引擎 | 串行融合 Transkun + Aria-AMT + ByteDance（含管弦乐 Aria 主导融合） |
+| **MuScriptor Large (1.4B)** | S 旗舰 · 8G (实测峰值 ~3.5G) | ~5.6 GB (BF16 流式) | CC BY-NC 4.0（需 HF Token） | 48 层 1.4B 旗舰多乐器大模型，低显存流式加载防 `mmap` 崩溃 |
+| **MuScriptor Medium (307M)** | S 旗舰 · 6G+ | ~1.2 GB | CC BY-NC 4.0（需 HF Token） | 均衡多乐器条件转写大模型，内置 4 步图文向导与 DPAPI 密钥加密 |
+| **Aria-AMT** | A+ 次旗舰 · 4G+ | ~426 MB | Apache-2.0 | 双阈值弱音保护与动态游标防截断，适应真实录音与强弱大动态 |
+| **Transkun 2.0** | A 专业 · 纯 CPU | ~54 MB | MIT | 随包内置秒级就绪，原生 float32 直喂，纯 CPU 即可高速转写 |
+| **ByteDance High-Res** | B 标准 · 4G+ | ~165 MB | CC BY 4.0（代码 MIT） | 纯 PyTorch 内嵌 CRNN 高分辨率钢琴与 CC64 踏板模型 |
+| **MuScriptor GGUF (Small/Med/Large)** | B / A+ / S · CPU~6G | ~200 MB–2.6 GB | CC BY-NC 4.0 | 可选 GGUF+Vulkan 量化权重（配合独立 sidecar 桥接运行） |
+
+### 音源分离、去混响与辅助分析模型
+
+| 模型 | 类别 / 等级 | 推荐显存 | 说明 |
+| --- | --- | --- | --- |
+| **BS-RoFormer HyperACE v2（两阶段 / 2 轨）** | 音源分离 · S 旗舰 | 6G+ | 日常默认主力，两阶段超净析出干琴音色（人声 11.39 / 伴奏 17.70 dB） |
+| **BS-RoFormer Resurrection（两阶段 / 2 轨）** | 音源分离 · S 旗舰 | 6G+ | 厚和声、强压缩流行混音备选，保留清晰击键瞬态 |
+| **BS-RoFormer Revive 2（2 轨）** | 音源分离 · S 旗舰 | 6G+ | 超低串音专精，极净人声/伴奏剥离 |
+| **BS-RoFormer 6 轨 / ViperX 两阶段** | 音源分离 · S 旗舰 | 6G+ | 独立析出钢琴 / 吉他 / 人声 / 鼓组 / 贝斯 / 其他共 6 轨 |
+| **BS-RoFormer 4 轨** | 音源分离 · A+ 次旗舰 | 6G+ | MUSDB18 高精度 4 轨模型（SDR 9.66 dB） |
+| **Mel-Band RoFormer 去混响** | 预处理开关 · S 旗舰 | 6G+ | `anvuew` 18.81 dB 温和去混响，改善现场与大厅音符粘连 |
+| **Demucs `htdemucs_ft` / `htdemucs`** | 音源分离 · B / C | 6G+ / 4G / CPU | 经典 4 轨与轻量 CPU 兜底方案 |
+| **Beat This / BTC-ISMIR19 / RMVPE / ADTOF** | 辅助分析 · A / A+ | CPU / 通用 | 深度节拍拍号追踪、170 类和弦识别、人声基频与鼓组分析 |
 
 ---
 
-## FFmpeg（推荐自行安装）
+## FFmpeg（按需安装）
 
-因许可证原因，安装包**不捆绑 FFmpeg**。如需解码 MP3 / FLAC / M4A / OPUS 等非 WAV 音频格式，推荐安装 LGPL 构建：
+因许可证原因，安装包**不捆绑 FFmpeg**。解码 MP3 / FLAC / M4A / OPUS 等非 WAV 音频推荐安装 LGPL 构建并加入 `PATH`：
 
 ```powershell
 winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
 ```
 
-安装后确保 `ffmpeg.exe` 位于系统 `PATH` 即可（未安装不阻断启动，仅部分非 WAV 格式解码受限）。
+未安装 FFmpeg 不会阻断软件启动或核心运行，仅部分非 WAV 格式编解码受限。
 
 ---
 
 ## 常见问题
 
-**1. 为什么安装包只有约 31.6 MB，首次安装时却要下载数 GB 运行库？**  
-不同显卡对应的 PyTorch 构建不同（RTX 50 系为 `cu128`，GTX 10 ~ RTX 40 系为 `cu124`，无独显为 `cpu`），因此安装包只打包源码、Tauri 2 宿主、`MuseScore_General.sf3` 音色库与 `uv.exe`，首次安装阶段按本机显卡拉取对应运行库。已存在 `.venv` 的覆盖更新不会重新下载。
+**1. 为什么安装包只有约 32.1 MB，首次安装时还需要下载运行库？**  
+不同品牌与代际显卡匹配的 PyTorch 构建差异较大（`cu128` / `cu124` / `rocm` / `xpu` / `cpu`），因此安装包仅打包源码、Tauri 宿主、音色库与 `uv.exe`，首次安装再按本机硬件拉取对应依赖。后续覆盖升级不会重复下载。
 
-**2. 没有 NVIDIA 独显可以用吗？**  
-可以。安装向导会自动预选 `cpu` 档位，内置的 Transkun 2.0 在纯 CPU 环境下即可完成钢琴转写。
+**2. AMD 或 Intel 显卡在实验中遇到问题怎么办？**  
+`rocm` 与 `xpu` 目前处于 **实验性 Beta** 阶段（由于驱动版本与架构差异可能存在个别兼容性问题）。安装期若拉取或校验失败会自动回退至纯 CPU 版 PyTorch；如运行中想手动切换，打开开始菜单 `omip` 目录下的「**切换显卡或修复环境**」重新选择 `cpu` 即可。
 
-**3. 如何切换显卡档位、修复环境或检查版本更新？**  
-打开开始菜单 `omip` 目录下的「切换显卡或修复环境」，即可重新选择 `cu128` / `cu124` / `cpu` 档位并增量校验或补齐依赖；在软件右上角「设置与更新」页面可直接点击「检查更新」，检测到新版本后支持签名校验与无界面静默升级。
+**3. 如何无损升级或清理已下载模型？**  
+在软件内打开右上角「设置与更新 -> 检查更新」即可执行 Ed25519 + SHA256 验签后的静默无损升级；所有模型权重均存放在可自定义的模型目录中，可在「模型中心」直接管理或删除。
 
 ---
 
 ## 开发者指南
 
-### 本地开发环境
+### 本地开发环境与分层测试
 
 ```powershell
-# 1. Python 后端环境
+# 1. 准备 Python 3.12 环境与依赖校验
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe bootstrap\check_env.py
 
-# 2. 构建前端产物（React 19 + Vite + Tailwind）
+# 2. 构建前端产物（React 19 + TypeScript + Vite）
 npm --prefix frontend install
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 
-# 3. 编译或调试 Tauri 2 Rust 宿主
+# 3. 检查前端 5 语言词条一致性与 Rust 单元测试
+.venv\Scripts\python.exe tools\check_i18n.py
 cargo test --manifest-path src-tauri\Cargo.toml
-cargo build --manifest-path src-tauri\Cargo.toml --release --features custom-protocol
-```
 
-运行全量分层自动化测试（`core` + `server` + `frontend` + `rust`）：
-
-```powershell
+# 4. 运行核心与集成回归测试
 .venv\Scripts\python.exe tools\run_all_tests.py
 ```
 
-### 构建 Windows 安装包与签名更新清单
+### 构建 5 语言 Windows 安装包与签名更新清单
 
-需本机已安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)、Rust 工具链、Node.js 及 `uv`：
+需本机已配置 Inno Setup 6、Rust 工具链（MinGW target）、Node.js 与 `uv`：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build\build_installer.ps1
 ```
 
-脚本会依次构建 `frontend/dist` 与 `src-tauri/target/release/omip.exe` -> 暂存合法发行文件（自动排除 `gui\`、`__pycache__`、模型权重等）-> 调用 `ISCC.exe` 输出 `dist_installer\omip_Setup.exe`、`omip_Setup.exe.sha256` 与 `latest.json`（若本机配置了发布私钥，将自动签发并验证 `latest.json` 的 Ed25519 数字签名）。
+输出位于 `dist_installer\omip_Setup.exe`、`omip_Setup.exe.sha256` 与 `latest.json`。
 
 ---
 
 ## 目录结构
 
 ```text
-main.py                    Python AI 后端启动入口（支持 --server / 离线自检）
-bootstrap/                 环境自检与增量配置脚本（check_env.py / setup.ps1）
-build/                     Inno Setup 打包脚本（build_installer.ps1 / installer.iss）
-frontend/                  Tauri 2 Web 前端（React 19 + TypeScript + Vite + Tailwind）
-src-tauri/                 Tauri 2 Rust 桌面宿主（Win32 Job Object / 三锁 / 静默更新跳板）
+main.py                    Python AI 后端入口（--server / 离线自检）
+bootstrap/                 环境自检与多语言增量部署（check_env.py / setup.ps1）
+build/                     Inno Setup 5 语言打包脚本（build_installer.ps1 / installer.iss / languages/）
+frontend/                  Tauri 2 Web 工作台（React 19 + TypeScript + 5 语言 i18n）
+src-tauri/                 Tauri 2 Rust 宿主（Win32 Job Object / 5 语言托盘弹窗 / 静默更新跳板）
 src/midi_ai/
-  config.py                路径 / 模型配置 / 设置与 DPAPI 密钥存储
-  core/                    separation / roformer / piano_engines / task_runner / updater / playback
+  config.py                模型清单 / 路径 / 设置与 Windows DPAPI 密钥存储
+  core/                    分离 / 转写融合 / 音频体检 / ETA / 局部重扒 / 软波表 / 更新器
   server/                  FastAPI REST + Range 音频流 + WebSocket 首帧鉴权接口
-  resources/               omip SVG 矢量标识 / app_icon / MuseScore_General.sf3 / 许可声明
-tools/                     分层测试入口（run_all_tests.py）与基准脚本
-tests/                     core / server / E2E 自动化回归测试套件
+  resources/               SVG 矢量标识 / MuseScore_General.sf3 / 许可声明
+tools/                     run_all_tests.py 与 check_i18n.py 检查入口
+tests/                     core / server / E2E / 安装与显卡匹配自动化回归套件
 ```
 
 ---
 
 ## 许可证
 
-- 本项目源码与安装包：**omip 非商业使用许可协议（仅限非商业使用，禁止销售 / 售卖）**（见 [LICENSE](LICENSE)）
+- 本项目自身原创源码与安装包：**omip 非商业使用许可协议（仅限非商业使用，禁止销售 / 售卖）**（见 [LICENSE](LICENSE)）
 - 内置音色库 `MuseScore_General.sf3`：见 `src/midi_ai/resources/licenses/MuseScore_General_License.md`
 - Aria-AMT 推理适配署名（Apache-2.0）：见 `src/midi_ai/resources/licenses/Aria_AMT_Apache2_Notice.md`
 - 全部第三方依赖与模型权重许可清单：见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)

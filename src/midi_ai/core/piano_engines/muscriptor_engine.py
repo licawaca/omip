@@ -33,13 +33,14 @@ from ...config import (
     has_hf_token,
     load_hf_token,
     mask_secret,
+    muscriptor_large_model_dir,
     muscriptor_model_dir,
     weight_file_complete,
 )
 from ...exceptions import ModelLoadError, TaskCancelled, TranscriptionError
 from ...logging_setup import get_logger
 from ..audio import decode_float
-from ..gpu import empty_cache, is_oom_error, resolve_device
+from ..gpu import empty_cache, is_gpu_device, is_oom_error, resolve_device
 from ..midi_project import MidiNote, MidiProject, MidiTrack
 
 log = get_logger("muscriptor")
@@ -67,13 +68,19 @@ ProgressCb = Callable[[float, str], None]
 CancelCb = Callable[[], bool]
 
 MUSCRIPTOR_REPO_ID = "MuScriptor/muscriptor-medium"
+MUSCRIPTOR_LARGE_REPO_ID = "MuScriptor/muscriptor-large"
 MUSCRIPTOR_LICENSE = "CC BY-NC 4.0"
 DEFAULT_INSTRUMENTS = ("acoustic_piano",)
 
-_PROBE_ENDPOINTS = (
-    f"https://hf-mirror.com/api/models/{MUSCRIPTOR_REPO_ID}",
-    f"https://huggingface.co/api/models/{MUSCRIPTOR_REPO_ID}",
-)
+
+def _probe_endpoints_for_repo(repo_id: str) -> tuple[str, ...]:
+    return (
+        f"https://hf-mirror.com/{repo_id}/resolve/main/config.json",
+        f"https://huggingface.co/{repo_id}/resolve/main/config.json",
+    )
+
+
+_PROBE_ENDPOINTS = _probe_endpoints_for_repo(MUSCRIPTOR_REPO_ID)
 
 
 _PYPI_MIRROR_URLS: tuple[str, ...] = (
@@ -169,8 +176,11 @@ def get_muscriptor_status() -> dict[str, Any]:
     cache_dir = muscriptor_model_dir()
     model_file = cache_dir / "model.safetensors"
     ok_file, reason = weight_file_complete(model_file)
+    large_dir = muscriptor_large_model_dir()
+    ok_large, reason_large = weight_file_complete(large_dir / "model.safetensors")
     return {
         "repo_id": MUSCRIPTOR_REPO_ID,
+        "large_repo_id": "MuScriptor/muscriptor-large",
         "license": MUSCRIPTOR_LICENSE,
         "non_commercial_only": True,
         "has_token": has_hf_token(),
@@ -178,19 +188,25 @@ def get_muscriptor_status() -> dict[str, Any]:
         "weights_ready": ok_file,
         "weights_reason": reason if not ok_file else "",
         "cache_dir": str(cache_dir),
+        "large_weights_ready": ok_large,
+        "large_weights_reason": reason_large if not ok_large else "",
+        "large_cache_dir": str(large_dir),
     }
 
 
 def test_muscriptor_connectivity(
     token: str | None = None,
     *,
+    repo_id: str | None = None,
     timeout: int = 12,
-    endpoints: tuple[str, ...] = _PROBE_ENDPOINTS,
+    endpoints: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """检测 HF Token 对 ``MuScriptor/muscriptor-medium`` 受限仓库的连通性与权限。
+    """检测 HF Token 对 ``MuScriptor`` 受限仓库真实权重文件的连通性与协议权限。
 
     若国内镜像带 Token 出现 401/403 鉴权透传异常，自动跳过镜像回落官方 ``huggingface.co``。
     """
+    eff_repo = (repo_id or MUSCRIPTOR_REPO_ID).strip() or MUSCRIPTOR_REPO_ID
+    probe_urls = endpoints if endpoints is not None else _probe_endpoints_for_repo(eff_repo)
     eff_token = (token or load_hf_token() or "").strip()
     if not eff_token:
         return {
@@ -198,15 +214,16 @@ def test_muscriptor_connectivity(
             "code": "missing_token",
             "message": "尚未配置 Hugging Face Read Token。",
             "endpoint": "",
+            "repo_id": eff_repo,
         }
 
     last_err = ""
-    for idx, url in enumerate(endpoints):
+    for idx, url in enumerate(probe_urls):
         req = urllib.request.Request(
             url,
             headers={
-                "Authorization": f"Bearer {eff_token}",
-                "User-Agent": "omip/1.0.1",
+                "Authorization": f"Bearer {eff_repo and eff_token}",
+                "User-Agent": "omip/1.1.0",
             },
         )
         try:
@@ -217,15 +234,16 @@ def test_muscriptor_connectivity(
                 return {
                     "ok": True,
                     "code": "ok",
-                    "message": "Hugging Face Token 验证通过，可访问 MuScriptor Medium。",
+                    "message": f"Hugging Face Token 验证通过，可访问 {eff_repo}。",
                     "endpoint": url,
+                    "repo_id": eff_repo,
                     "gated": gated,
                 }
         except urllib.error.HTTPError as exc:
             code = int(getattr(exc, "code", 0))
             is_mirror = "huggingface.co" not in url
-            if code in (401, 403) and is_mirror and idx + 1 < len(endpoints):
-                log.info("HF 镜像返回 %d，自动回落官方源校验 Token", code)
+            if code in (401, 403) and is_mirror and idx + 1 < len(probe_urls):
+                log.info("HF 镜像返回 %d，自动回落官方源校验 Token（%s）", code, eff_repo)
                 last_err = f"镜像返回 HTTP {code}"
                 continue
             if code == 401:
@@ -234,13 +252,18 @@ def test_muscriptor_connectivity(
                     "code": "invalid_token",
                     "message": "Token 无效或已过期（HTTP 401），请检查并重新生成 Read Token。",
                     "endpoint": url,
+                    "repo_id": eff_repo,
                 }
             if code == 403:
                 return {
                     "ok": False,
                     "code": "license_not_accepted",
-                    "message": "HTTP 403：请在 Hugging Face 页面勾选同意 MuScriptor CC BY-NC 4.0 协议后再试。",
+                    "message": (
+                        f"HTTP 403：您的 Hugging Face 账号尚未同意 {eff_repo} 的协议，"
+                        f"请打开 https://huggingface.co/{eff_repo} 点击「Agree and access repository」后再试。"
+                    ),
                     "endpoint": url,
+                    "repo_id": eff_repo,
                 }
             last_err = mask_secret(f"HTTP {code}: {exc}")
         except Exception as exc:  # noqa: BLE001
@@ -250,7 +273,8 @@ def test_muscriptor_connectivity(
         "ok": False,
         "code": "network_error",
         "message": f"无法连接 Hugging Face（{last_err or '网络超时'}）。",
-        "endpoint": endpoints[-1] if endpoints else "",
+        "endpoint": probe_urls[-1] if probe_urls else "",
+        "repo_id": eff_repo,
     }
 
 
@@ -279,6 +303,7 @@ class MuScriptorTranscriber:
 
     name = "MuScriptor Medium"
     key = "muscriptor_medium"
+    _variant = "medium"
 
     def __init__(self, model_manager: Any = None) -> None:
         from ..model_manager import default_model_manager  # noqa: PLC0415
@@ -302,8 +327,14 @@ class MuScriptorTranscriber:
         if cancel_cb is not None and cancel_cb():
             raise TaskCancelled("用户取消转写")
 
-        instruments = list(getattr(params, "muscriptor_instruments", DEFAULT_INSTRUMENTS) or DEFAULT_INSTRUMENTS)
+        raw_inst = getattr(params, "muscriptor_instruments", DEFAULT_INSTRUMENTS)
+        if raw_inst is None:
+            instruments = list(DEFAULT_INSTRUMENTS)
+        else:
+            instruments = [str(x).strip() for x in raw_inst if str(x).strip()]
         device, _note = resolve_device(getattr(params, "device", "auto"))
+        engine_key = self.key
+        variant = self._variant
 
         def _frame_fallback(
             windows: list[tuple[float, float]],
@@ -318,7 +349,7 @@ class MuScriptorTranscriber:
             from .bytedance_hr import ByteDanceHrTranscriber  # noqa: PLC0415
 
             # 严格 8GB 显存守门：加载帧级模型前先彻底释放 MuScriptor
-            self._mm.unload("muscriptor_medium")
+            self._mm.unload(engine_key)
             empty_cache()
 
             if find_model_weight("bytedance_hr") is not None:
@@ -417,7 +448,7 @@ class MuScriptorTranscriber:
             from ..transcription import TranscribeParams, TranskunTranscriber  # noqa: PLC0415
 
             # 严格 8GB 显存守门：加载声学双校参考模型前先彻底释放 MuScriptor
-            self._mm.unload("muscriptor_medium")
+            self._mm.unload(engine_key)
             empty_cache()
 
             ref_engine = TranskunTranscriber(model_manager=self._mm)
@@ -453,23 +484,24 @@ class MuScriptorTranscriber:
                 empty_cache()
 
         token = load_hf_token()
-        cache_dir = muscriptor_model_dir()
+        cache_dir = muscriptor_large_model_dir() if variant == "large" else muscriptor_model_dir()
         prev_env = _configure_hf_cache_env(cache_dir, token)
         try:
             try:
-                model = self._mm.load_muscriptor(device=device, progress=progress_cb)
+                model = self._mm.load_muscriptor(device=device, progress=progress_cb, variant=variant)
             except ModelLoadError as exc:
-                if device == "cuda" and is_oom_error(exc):
+                if is_gpu_device(device) and is_oom_error(exc):
                     log.warning("MuScriptor 加载显存不足，回退 CPU：%s", mask_secret(str(exc)))
-                    self._mm.unload("muscriptor_medium")
+                    self._mm.unload(engine_key)
                     empty_cache()
                     device = "cpu"
-                    model = self._mm.load_muscriptor(device="cpu", progress=progress_cb)
+                    model = self._mm.load_muscriptor(device="cpu", progress=progress_cb, variant=variant)
                 else:
                     raise
 
             if progress_cb:
-                progress_cb(0.25, f"MuScriptor 转写中（条件乐器：{', '.join(instruments)}）")
+                inst_label = ", ".join(instruments) if instruments else "自动识别全乐器"
+                progress_cb(0.25, f"{self.name} 转写中（条件乐器：{inst_label}）")
 
             try:
                 midi_bytes = self._invoke_model(
@@ -484,12 +516,12 @@ class MuScriptorTranscriber:
             except TaskCancelled:
                 raise
             except Exception as exc:
-                if device == "cuda" and is_oom_error(exc):
+                if is_gpu_device(device) and is_oom_error(exc):
                     log.warning("MuScriptor CUDA OOM，自动回退 CPU：%s", mask_secret(str(exc)))
                     model = None
-                    self._mm.unload("muscriptor_medium")
+                    self._mm.unload(engine_key)
                     empty_cache()
-                    cpu_model = self._mm.load_muscriptor(device="cpu", progress=None)
+                    cpu_model = self._mm.load_muscriptor(device="cpu", progress=None, variant=variant)
                     midi_bytes = self._invoke_model(
                         cpu_model,
                         src,
@@ -517,6 +549,9 @@ class MuScriptorTranscriber:
                 project = midi_bytes
             else:
                 raise TranscriptionError("MuScriptor 返回了未知类型的 MIDI 输出")
+            for tr in project.tracks:
+                if not tr.source:
+                    tr.source = self.key
         finally:
             tmp_mid.unlink(missing_ok=True)
 
@@ -540,12 +575,19 @@ class MuScriptorTranscriber:
         return sorted(seeks)
 
     @staticmethod
-    def _midi_bytes_to_project(midi_bytes: bytes, name: str = "muscriptor") -> MidiProject:
+    def _midi_bytes_to_project(
+        midi_bytes: bytes,
+        name: str = "muscriptor",
+        source: str = "muscriptor_medium",
+    ) -> MidiProject:
         with tempfile.TemporaryDirectory(prefix="ms_parse_") as td:
             p = pathlib.Path(td) / "chunk.mid"
             p.write_bytes(bytes(midi_bytes))
             proj = MidiProject.load(p)
             proj.name = name
+            for tr in proj.tracks:
+                if not tr.source:
+                    tr.source = source
             return proj
 
     @staticmethod
@@ -1439,8 +1481,17 @@ class MuScriptorTranscriber:
         base_proj = (
             base_bytes
             if isinstance(base_bytes, MidiProject)
-            else cls._midi_bytes_to_project(bytes(base_bytes), name=src.stem)
+            else cls._midi_bytes_to_project(bytes(base_bytes), name=src.stem, source=cls.key)
         )
+        is_solo_piano = len(instruments) > 0 and set(instruments) == {"acoustic_piano"}
+        if (not is_solo_piano) or len(base_proj.tracks) > 1:
+            log.info(
+                "MuScriptor 非单钢琴轨输出（instruments=%s, tracks=%d），跳过单轨扁平修复以保留多轨/鼓轨结构",
+                instruments or ["auto"],
+                len(base_proj.tracks),
+            )
+            return None
+
         base_notes: list[MidiNote] = []
         for tr in base_proj.tracks:
             base_notes.extend(tr.notes)
@@ -1493,7 +1544,7 @@ class MuScriptorTranscriber:
             sub_proj = (
                 sub_bytes
                 if isinstance(sub_bytes, MidiProject)
-                else cls._midi_bytes_to_project(bytes(sub_bytes), name="sub")
+                else cls._midi_bytes_to_project(bytes(sub_bytes), name="sub", source=cls.key)
             )
             recovered: list[MidiNote] = []
             for tr in sub_proj.tracks:
@@ -1530,7 +1581,7 @@ class MuScriptorTranscriber:
         target_track = (
             base_proj.tracks[0]
             if base_proj.tracks
-            else MidiTrack(name="acoustic piano", source="muscriptor_medium")
+            else MidiTrack(name="acoustic piano", source=cls.key)
         )
         merged_all_notes: list[MidiNote] = [
             MidiNote(start=n.start, end=n.end, pitch=n.pitch, velocity=n.velocity)
@@ -1855,14 +1906,12 @@ class MuScriptorTranscriber:
             warnings.catch_warnings(record=True) as caught_warns,
         ):
             warnings.simplefilter("always", RuntimeWarning)
-            if hasattr(model, "transcribe_to_midi"):
-                try:
-                    return model.transcribe_to_midi(str(src), instruments=instruments)
-                except TypeError:
-                    return model.transcribe_to_midi(str(src))
             if hasattr(model, "events_to_midi_bytes") and hasattr(model, "transcribe"):
                 try:
-                    stream = model.transcribe(str(src), instruments=instruments)
+                    if instruments:
+                        stream = model.transcribe(str(src), instruments=instruments)
+                    else:
+                        stream = model.transcribe(str(src))
                 except TypeError:
                     stream = model.transcribe(str(src))
                 events = []
@@ -1891,10 +1940,67 @@ class MuScriptorTranscriber:
                 if repaired is not None:
                     return repaired
                 return midi_bytes
+            if hasattr(model, "transcribe_to_midi"):
+                try:
+                    if instruments:
+                        return model.transcribe_to_midi(str(src), instruments=instruments)
+                    return model.transcribe_to_midi(str(src))
+                except TypeError:
+                    return model.transcribe_to_midi(str(src))
             if hasattr(model, "transcribe"):
                 with tempfile.TemporaryDirectory(prefix="muscriptor_out_") as td:
                     tmp_mid = pathlib.Path(td) / "out.mid"
-                    model.transcribe(str(src), output_path=str(tmp_mid), instruments=instruments)
-                    if tmp_mid.is_file():
-                        return tmp_mid.read_bytes()
-        raise TranscriptionError("已安装的 muscriptor 实例缺少可用的转写接口")
+                    try:
+                        if instruments:
+                            model.transcribe(str(src), output_path=str(tmp_mid), instruments=instruments)
+                        else:
+                            model.transcribe(str(src), output_path=str(tmp_mid))
+                    except TypeError:
+                        model.transcribe(str(src), output_path=str(tmp_mid))
+                    return tmp_mid.read_bytes()
+            raise TranscriptionError("MuScriptor 实例缺少可用转写接口")
+
+
+class MuScriptorLargeTranscriber(MuScriptorTranscriber):
+    """MuScriptor Large (1.4B, 48层) 旗舰条件多乐器转写器（CUDA BF16 <= 3.8GB）。"""
+
+    name = "MuScriptor Large (1.4B · 旗舰多乐器)"
+    key = "muscriptor_large"
+    _variant = "large"
+
+
+MUSCRIPTOR_INSTRUMENT_OPTIONS: tuple[dict[str, Any], ...] = (
+    {"key": "acoustic_piano", "label": "原声钢琴", "program": 0, "is_drum": False},
+    {"key": "electric_piano", "label": "电钢琴", "program": 4, "is_drum": False},
+    {"key": "acoustic_guitar", "label": "木吉他", "program": 24, "is_drum": False},
+    {"key": "clean_electric_guitar", "label": "清音电吉他", "program": 27, "is_drum": False},
+    {"key": "distorted_electric_guitar", "label": "失真电吉他", "program": 30, "is_drum": False},
+    {"key": "electric_bass", "label": "电贝斯", "program": 33, "is_drum": False},
+    {"key": "acoustic_bass", "label": "原声贝斯", "program": 32, "is_drum": False},
+    {"key": "violin", "label": "小提琴", "program": 40, "is_drum": False},
+    {"key": "cello", "label": "大提琴", "program": 42, "is_drum": False},
+    {"key": "string_ensemble", "label": "弦乐合奏", "program": 48, "is_drum": False},
+    {"key": "voice", "label": "人声旋律", "program": 52, "is_drum": False},
+    {"key": "flutes", "label": "长笛 / 木管", "program": 73, "is_drum": False},
+    {"key": "soprano_and_alto_sax", "label": "萨克斯", "program": 65, "is_drum": False},
+    {"key": "trumpet", "label": "小号 / 铜管", "program": 56, "is_drum": False},
+    {"key": "synth_lead", "label": "合成主音", "program": 80, "is_drum": False},
+    {"key": "drums", "label": "架子鼓 / 打击乐", "program": 0, "is_drum": True},
+)
+
+MUSCRIPTOR_VALID_INSTRUMENTS: frozenset[str] = frozenset(
+    {
+        "acoustic_piano", "electric_piano", "chromatic_percussion", "organ",
+        "acoustic_guitar", "clean_electric_guitar", "distorted_electric_guitar",
+        "acoustic_bass", "electric_bass", "violin", "viola", "cello", "contrabass",
+        "orchestral_harp", "timpani", "string_ensemble", "synth_strings", "voice",
+        "orchestra_hit", "trumpet", "trombone", "tuba", "french_horn", "brass_section",
+        "soprano_and_alto_sax", "tenor_sax", "baritone_sax", "oboe", "english_horn",
+        "bassoon", "clarinet", "flutes", "synth_lead", "synth_pad", "drums",
+    }
+)
+
+
+def get_muscriptor_instrument_options() -> list[dict[str, Any]]:
+    """返回前端展示的 MuScriptor 官方合法乐器选项。"""
+    return [dict(item) for item in MUSCRIPTOR_INSTRUMENT_OPTIONS]

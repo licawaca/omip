@@ -7,6 +7,7 @@ import { omipClient } from "../api/client";
 import {
   attachAudioElement,
   cancelAudioRamp,
+  detachAudioElement,
   rampAudioVolume,
   resumeAudioContext,
   setAudioVolumeSmooth,
@@ -14,6 +15,7 @@ import {
   waitForAudioSeeked,
 } from "../utils/audioRamp";
 import type { StemMixerState } from "./TransportBar";
+import { useI18n } from "../i18n";
 import type { SongSummary, StemSummary } from "../types/api";
 
 export interface StemAuditionDeckProps {
@@ -23,6 +25,7 @@ export interface StemAuditionDeckProps {
   playing: boolean;
   onPlayingChange: (playing: boolean) => void;
   pauseNonce: number;
+  spaceBound?: boolean;
   stemLabelMap?: Record<string, { label: string; color: string }>;
 }
 
@@ -41,8 +44,10 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
   playing,
   onPlayingChange,
   pauseNonce,
+  spaceBound: _spaceBound = false,
   stemLabelMap,
 }) => {
+  const { t } = useI18n();
   const poolRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const waveContainerRef = useRef<HTMLDivElement>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -115,6 +120,7 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
     for (const [k, el] of pool.entries()) {
       if (!valid.has(k)) {
         el.pause();
+        detachAudioElement(el);
         el.removeAttribute("src");
         pool.delete(k);
       }
@@ -146,6 +152,7 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
       for (const el of poolRef.current.values()) {
         cancelAudioRamp(el);
         el.pause();
+        detachAudioElement(el);
         el.removeAttribute("src");
       }
       poolRef.current.clear();
@@ -566,10 +573,10 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
         ctx.fillStyle = inkDisabled;
         ctx.font = "11px Inter, sans-serif";
         const msg = !hasStems
-          ? "分轨完成后在此显示可拖动分轨波形"
+          ? t("deck.noStemsHint")
           : loadingWave
-            ? "正在生成所选分轨波形..."
-            : "暂无波形数据";
+            ? t("deck.loadingWave")
+            : t("deck.noWaveData");
         ctx.fillText(msg, 10, midY + 4);
       }
 
@@ -597,7 +604,7 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
     const ro = new ResizeObserver(draw);
     ro.observe(container);
     return () => ro.disconnect();
-  }, [peaks, stemTime, duration, hasStems, scrubbing, waveColor, selectedKeys.length, loadingWave]);
+  }, [peaks, stemTime, duration, hasStems, scrubbing, waveColor, selectedKeys.length, loadingWave, t]);
 
   const updateScrubPosition = (clientX: number) => {
     if (!waveContainerRef.current || !hasStems || duration <= 0) return;
@@ -632,12 +639,12 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
 
   const activeDesc =
     !hasStems
-      ? "未分轨"
+      ? t("deck.noStems")
       : selectedKeys.length === 0
-        ? "未勾分轨"
+        ? t("deck.noChecked")
         : selectedKeys.length === 1
           ? stemLabelMap?.[selectedKeys[0].toLowerCase()]?.label ?? selectedKeys[0]
-          : `已选 ${selectedKeys.length}/${stems.length} 轨`;
+          : t("deck.selRatio", { done: selectedKeys.length, total: stems.length });
 
   return (
     <div className="p-2 border-t border-line bg-surface/95 space-y-1.5 shrink-0">
@@ -652,14 +659,14 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
             }}
             title={
               !hasStems
-                ? "完成分轨后可播放"
+                ? t("deck.noStems")
                 : !playing && audibleKeys.length === 0
-                  ? "当前没有可发声分轨（请取消静音或勾选至少一条非零音量分轨）"
+                  ? t("deck.noChecked")
                   : playing
-                    ? "暂停分轨试听"
-                    : "从当前位置播放已勾选分轨"
+                    ? t("transport.pause")
+                    : t("transport.play")
             }
-            aria-label={playing ? "暂停分轨试听" : "播放已勾选分轨"}
+            aria-label={playing ? t("transport.pause") : t("transport.play")}
             className={[
               "h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 font-medium transition-all duration-150 active:scale-95 disabled:opacity-40 disabled:pointer-events-none shrink-0",
               playing
@@ -668,15 +675,15 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
             ].join(" ")}
           >
             {playing ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-            <span>{playing ? "暂停" : "播放"}</span>
+            <span>{playing ? t("transport.pause") : t("transport.play")}</span>
           </button>
 
           <button
             type="button"
             disabled={!hasStems}
             onClick={stopStems}
-            title="停止分轨试听并归零"
-            aria-label="停止分轨试听"
+            title={t("deck.stopTip")}
+            aria-label={t("transport.stop")}
             className="h-6 w-6 rounded-[6px] border border-line bg-canvas text-ink-secondary hover:text-ink-primary hover:border-line-strong inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 disabled:pointer-events-none shrink-0"
           >
             <Square className="w-2.5 h-2.5" />
@@ -687,8 +694,8 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
             disabled={!hasStems}
             aria-pressed={stemLoop}
             onClick={() => setStemLoop((v) => !v)}
-            title={stemLoop ? "分轨循环：已开启" : "分轨循环：关闭"}
-            aria-label="分轨循环播放"
+            title={stemLoop ? t("deck.loopOn") : t("deck.loopOff")}
+            aria-label={t("transport.loop")}
             className={[
               "h-6 w-6 rounded-[6px] border inline-flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-40 disabled:pointer-events-none shrink-0",
               stemLoop
@@ -735,7 +742,7 @@ export const StemAuditionDeck: React.FC<StemAuditionDeckProps> = ({
         onPointerUp={finishStemScrub}
         onPointerCancel={finishStemScrub}
         onLostPointerCapture={finishStemScrub}
-        title={hasStems ? "点击或按住蓝线拖动定位分轨播放位置（与顶部原曲/MIDI 完全独立）" : undefined}
+        title={hasStems ? t("deck.scrubTip") : undefined}
         className={[
           "h-11 w-full rounded-[6px] border border-line bg-canvas overflow-hidden touch-none",
           hasStems ? (scrubbing ? "cursor-ew-resize" : "cursor-pointer") : "opacity-60",

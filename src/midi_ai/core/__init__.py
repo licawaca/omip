@@ -1,7 +1,6 @@
-"""处理内核：与 GUI 完全解耦。
+"""处理内核：与 UI 层完全解耦。
 
-所有内核模块禁止导入 PySide6。GUI 通过 ``midi_ai.core.tasks`` 的
-信号获取进度，内核只通过回调 / 日志与外界通信。
+所有内核模块保持纯 Python / PyTorch 实现，仅通过回调、日志与无 Qt 任务队列（``midi_ai.core.task_runner``）对外通信。
 """
 
 from __future__ import annotations
@@ -12,8 +11,9 @@ __all__ = [
     "model_manager",
     "separation",
     "transcription",
+    "pitch_radar",
     "midi_project",
     "postprocess",
     "playback",
-    "tasks",
+    "task_runner",
 ]

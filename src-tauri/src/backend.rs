@@ -1,4 +1,6 @@
-use std::io::{BufRead, BufReader};
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -124,7 +126,7 @@ fn spawn_backend_process(app_root: &Path, python_exe: &Path) -> Result<BackendIn
     .env("OMIP_ROOT", app_root)
     .env("PYTHONPATH", app_root.join("src"))
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -138,6 +140,28 @@ fn spawn_backend_process(app_root: &Path, python_exe: &Path) -> Result<BackendIn
         let _ = child.wait();
         return Err(err);
     }
+
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+    if let Some(stderr) = child.stderr.take() {
+        let tail_ref = Arc::clone(&stderr_tail);
+        let log_path = resolve_stderr_log_path(app_root);
+        std::thread::spawn(move || {
+            drain_stderr_to_ring_and_log(BufReader::new(stderr), tail_ref, log_path);
+        });
+    }
+
+    let format_stderr_hint = || -> String {
+        let guard = match stderr_tail.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.is_empty() {
+            return String::new();
+        }
+        let start = guard.len().saturating_sub(8);
+        let lines: Vec<String> = guard.iter().skip(start).cloned().collect();
+        format!("\n[后端 stderr 摘要]\n{}", lines.join("\n"))
+    };
 
     let stdout = child
         .stdout
@@ -161,7 +185,7 @@ fn spawn_backend_process(app_root: &Path, python_exe: &Path) -> Result<BackendIn
             job.terminate();
             let _ = child.kill();
             let _ = child.wait();
-            return Err("等待 Python AI 后端启动超时 (30s)".to_string());
+            return Err(format!("等待 Python AI 后端启动超时 (30s){}", format_stderr_hint()));
         }
         match rx.recv_timeout(rem.min(Duration::from_millis(300))) {
             Ok(Ok(p)) => break p,
@@ -169,19 +193,19 @@ fn spawn_backend_process(app_root: &Path, python_exe: &Path) -> Result<BackendIn
                 job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e);
+                return Err(format!("{e}{}", format_stderr_hint()));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(status)) = child.try_wait() {
                     job.terminate();
-                    return Err(format!("Python AI 后端启动退出 ({status})"));
+                    return Err(format!("Python AI 后端启动退出 ({status}){}", format_stderr_hint()));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("Python 后端输出管道异常断开".to_string());
+                return Err(format!("Python 后端输出管道异常断开{}", format_stderr_hint()));
             }
         }
     };
@@ -192,6 +216,43 @@ fn spawn_backend_process(app_root: &Path, python_exe: &Path) -> Result<BackendIn
         child,
         job,
     })
+}
+
+fn resolve_stderr_log_path(app_root: &Path) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(|v| PathBuf::from(v).join("omip").join("logs"))
+        .unwrap_or_else(|| app_root.join(".cache").join("logs"));
+    let _ = std::fs::create_dir_all(&base);
+    base.join("backend_stderr.log")
+}
+
+fn drain_stderr_to_ring_and_log<R: BufRead>(
+    mut reader: R,
+    tail: Arc<Mutex<VecDeque<String>>>,
+    log_path: PathBuf,
+) {
+    let mut log_file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(&['\r', '\n'][..]).to_string();
+                if let Some(f) = log_file.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+                let mut guard = match tail.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.len() >= 64 {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+        }
+    }
 }
 
 fn parse_ready_port(line: &str) -> Option<u16> {

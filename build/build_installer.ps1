@@ -1,4 +1,4 @@
-﻿# omip v1.0.1 安装包构建脚本（Vite 前端 + Tauri 2 Rust 宿主 + Inno Setup 6）
+﻿# omip v1.1.0 安装包构建脚本（Vite 前端 + Tauri 2 Rust 宿主 + Inno Setup 6）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File build\build_installer.ps1
@@ -13,7 +13,7 @@
 
 param(
     [string]$UvPath = "",
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.1.0",
     [string]$DownloadBaseUrl = "https://github.com/licawaca/omip/releases/download",
     [string]$SigningKeyPath = "",
     [string]$ReleaseNotes = "",
@@ -45,9 +45,10 @@ foreach ($name in @("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
 $extraPaths = @()
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if (Test-Path -LiteralPath $cargoBin) { $extraPaths += $cargoBin }
-$mingwBin = "C:\Users\Lica\.local\opt\mingw\bin"
+$mingwBin = Join-Path $env:USERPROFILE ".local\opt\mingw\bin"
 if (Test-Path -LiteralPath $mingwBin) { $extraPaths += $mingwBin }
-$nodeCandidates = Get-ChildItem "C:\Users\Lica\.local\opt\node-*" -Directory -ErrorAction SilentlyContinue |
+$nodeOptRoot = Join-Path $env:USERPROFILE ".local\opt"
+$nodeCandidates = Get-ChildItem (Join-Path $nodeOptRoot "node-*") -Directory -ErrorAction SilentlyContinue |
     Sort-Object Name -Descending
 foreach ($nd in $nodeCandidates) {
     $extraPaths += $nd.FullName
@@ -155,6 +156,21 @@ if ($uvSrc) {
     Write-Host "  [OK]   bin\uv.exe <- $uvSrc" -ForegroundColor Green
 } else {
     Write-Host "  [警告] 未找到 uv.exe；setup.ps1 将回退使用系统 PATH 或镜像下载 uv。" -ForegroundColor Yellow
+}
+
+# 可选 GGUF 原生 Sidecar 与桥接脚本（若存在则随包暂存）
+$ggufBin = Join-Path $root "bin\omip-muscriptor-gguf.exe"
+if (Test-Path -LiteralPath $ggufBin -PathType Leaf) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin") | Out-Null
+    Copy-Item -LiteralPath $ggufBin -Destination (Join-Path $stage "bin\omip-muscriptor-gguf.exe") -Force
+    Write-Host "  [OK]   bin\omip-muscriptor-gguf.exe" -ForegroundColor Green
+}
+$bridgeSrc = Join-Path $root "native\muscriptor-gguf-sidecar\omip_sidecar_bridge.py"
+if (Test-Path -LiteralPath $bridgeSrc -PathType Leaf) {
+    $stageNative = Join-Path $stage "native\muscriptor-gguf-sidecar"
+    New-Item -ItemType Directory -Force -Path $stageNative | Out-Null
+    Copy-Item -LiteralPath $bridgeSrc -Destination (Join-Path $stageNative "omip_sidecar_bridge.py") -Force
+    Write-Host "  [OK]   native\muscriptor-gguf-sidecar\omip_sidecar_bridge.py" -ForegroundColor Green
 }
 
 foreach ($rel in @("main.py", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
@@ -266,12 +282,16 @@ if (-not $iscc) {
     throw "未检测到 Inno Setup 6 (ISCC.exe)"
 }
 
-# installer.iss 必须保留 UTF-8 BOM
-$issBytes = [System.IO.File]::ReadAllBytes($iss)
-if (-not ($issBytes.Length -ge 3 -and $issBytes[0] -eq 0xEF -and $issBytes[1] -eq 0xBB -and $issBytes[2] -eq 0xBF)) {
-    $bom = [byte[]](0xEF, 0xBB, 0xBF)
-    [System.IO.File]::WriteAllBytes($iss, $bom + $issBytes)
-    Write-Host "  [OK]   已为 installer.iss 补齐 UTF-8 BOM" -ForegroundColor Green
+# installer.iss 与自定义语言文件必须保留 UTF-8 BOM
+foreach ($bomTarget in @($iss, (Join-Path $scriptDir "languages\ChineseTraditional.isl"))) {
+    if (Test-Path -LiteralPath $bomTarget -PathType Leaf) {
+        $bytes = [System.IO.File]::ReadAllBytes($bomTarget)
+        if (-not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) {
+            $bom = [byte[]](0xEF, 0xBB, 0xBF)
+            [System.IO.File]::WriteAllBytes($bomTarget, $bom + $bytes)
+            Write-Host "  [OK]   已为 $(Split-Path -Leaf $bomTarget) 补齐 UTF-8 BOM" -ForegroundColor Green
+        }
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
@@ -293,7 +313,7 @@ $sha256 = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerIn
 
 $notesText = $ReleaseNotes
 if (-not $notesText) {
-    $notesText = "omip v${Version}：Tauri 2 + React 19 全新工作台、BS-RoFormer 6轨/4轨、Ensemble Pro 三模型融合、MuScriptor Medium、CC64 延音踏板全链路、2x 过采样纯净 MIDI 试听与无界面静默更新"
+    $notesText = "omip v${Version}：5语言安装包与启动器（简中/英/繁中/日/俄）、N/A/I显卡安全匹配与CPU兜底、BS-RoFormer 6轨/4轨、MuScriptor Large 低显存适配与多项工作台修复"
 }
 
 $manifestObj = [ordered]@{

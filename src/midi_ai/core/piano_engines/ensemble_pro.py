@@ -34,16 +34,133 @@ ProgressCb = Callable[[float, str], None]
 CancelCb = Callable[[], bool]
 
 _ENGINE_ORDER = ("transkun", "aria_amt", "bytedance_hr")
+_ULTRA_MUSCRIPTOR_PRIORITY = (
+    "muscriptor_large",
+    "muscriptor_medium",
+    "muscriptor_gguf_large",
+    "muscriptor_gguf_medium",
+)
+_NO_PHYSICAL_DUR_MODELS: frozenset[str] = frozenset({
+    "muscriptor_large",
+    "muscriptor_medium",
+    "muscriptor_gguf_large",
+    "muscriptor_gguf_medium",
+    "muscriptor_gguf_small",
+})
+_NO_CC64_MODELS: frozenset[str] = _NO_PHYSICAL_DUR_MODELS
+
 _ENGINE_WEIGHTS: dict[str, float] = {
     "transkun": 0.45,
     "bytedance_hr": 0.35,
     "aria_amt": 0.20,
+    "muscriptor_large": 0.42,
+    "muscriptor_medium": 0.38,
+    "muscriptor_gguf_large": 0.36,
+    "muscriptor_gguf_medium": 0.32,
+    "muscriptor_gguf_small": 0.24,
 }
 _PRIOR_RELIABILITY: dict[str, float] = {
     "transkun": 0.90,
     "bytedance_hr": 0.85,
     "aria_amt": 0.72,
+    "muscriptor_large": 0.92,
+    "muscriptor_medium": 0.88,
+    "muscriptor_gguf_large": 0.88,
+    "muscriptor_gguf_medium": 0.84,
+    "muscriptor_gguf_small": 0.74,
 }
+
+
+def _onset_tolerance(pitch: int, base_tol: float | None = None) -> float:
+    """按音区自适应起音容差：低音区(<45)放宽至 60ms，中高音保持 45ms。"""
+    if base_tol is not None:
+        return float(base_tol)
+    return 0.060 if int(pitch) < 45 else 0.045
+
+
+def _calibrate_velocities_by_median(
+    notes_by_model: dict[str, list[MidiNote]],
+    ref_key: str,
+) -> dict[str, list[MidiNote]]:
+    """按各模型力度中位数线性对齐校准，消除不同引擎默认力度分布差异（<5 音微测保持原值）。"""
+    medians: dict[str, float] = {}
+    for k, ns in notes_by_model.items():
+        if len(ns) >= 5:
+            vels = sorted(float(n.velocity) for n in ns)
+            medians[k] = vels[len(vels) // 2]
+    if len(medians) < 2:
+        return notes_by_model
+    ref_med = medians.get(ref_key)
+    if ref_med is None:
+        sorted_m = sorted(medians.values())
+        ref_med = sorted_m[len(sorted_m) // 2]
+    ref_med = max(48.0, min(105.0, ref_med))
+
+    out: dict[str, list[MidiNote]] = {}
+    for k, ns in notes_by_model.items():
+        med_k = medians.get(k)
+        if med_k is None or med_k < 20.0 or abs(med_k - ref_med) / max(ref_med, 1.0) <= 0.05:
+            out[k] = ns
+            continue
+        scale = max(0.70, min(1.45, ref_med / med_k))
+        out[k] = [
+            MidiNote(
+                start=n.start,
+                end=n.end,
+                pitch=n.pitch,
+                velocity=max(15, min(127, int(round(n.velocity * scale)))),
+                votes=n.votes,
+                confidence=n.confidence,
+                hand=getattr(n, "hand", ""),
+                finger=getattr(n, "finger", 0),
+            )
+            for n in ns
+        ]
+    return out
+
+
+def _trim_acoustic_decay_tail(
+    e_f0: np.ndarray | None,
+    pitch: int,
+    start: float,
+    end: float,
+    *,
+    sample_rate: int = 16000,
+    hop_length: int = 160,
+    hard_max_dur: float | None = None,
+) -> float:
+    """利用基频能量衰减曲线对过长单票尾音（或烤入踏板时值的音符）进行安全截尾。"""
+    eff_end = float(end)
+    if hard_max_dur is not None:
+        eff_end = min(eff_end, start + max(0.10, float(hard_max_dur)))
+    if e_f0 is None or not (21 <= pitch <= 108) or e_f0.shape[1] == 0:
+        return max(start + 0.025, eff_end)
+    if eff_end - start <= 0.45:
+        return max(start + 0.025, eff_end)
+
+    n_t = e_f0.shape[1]
+    row = e_f0[pitch - 21]
+    atk_f0 = max(0, min(n_t - 1, int(math.floor(start * sample_rate / hop_length))))
+    atk_f1 = max(atk_f0 + 1, min(n_t, int(math.ceil((start + 0.25) * sample_rate / hop_length))))
+    peak_e = float(np.max(row[atk_f0:atk_f1]))
+    if peak_e <= 1e-8:
+        return max(start + 0.025, eff_end)
+
+    # -28 dB 能量衰减阈值（线性幅值比 0.04），连续低于 0.25s 即判定声学衰减已结束
+    thresh = peak_e * 0.04
+    scan_start = max(atk_f1, int(math.floor((start + 0.35) * sample_rate / hop_length)))
+    scan_end = min(n_t, int(math.ceil(eff_end * sample_rate / hop_length)))
+    need_frames = max(3, int(round(0.25 * sample_rate / hop_length)))
+    quiet_run = 0
+    for f in range(scan_start, scan_end):
+        if float(row[f]) < thresh:
+            quiet_run += 1
+            if quiet_run >= need_frames:
+                cut_t = (f - need_frames + 1) * hop_length / float(sample_rate) + 0.08
+                return max(start + 0.08, min(eff_end, cut_t))
+        else:
+            quiet_run = 0
+    return max(start + 0.025, eff_end)
 
 
 def _flatten_track(proj: MidiProject, source_name: str) -> tuple[list[MidiNote], list[MidiControlChange]]:
@@ -243,40 +360,69 @@ def _compute_pitch_rel_energy(
 
 def _cluster_pitch_notes(
     notes_by_model: dict[str, list[MidiNote]],
-    match_tol_sec: float = 0.03,
+    match_tol_sec: float = 0.035,
 ) -> list[dict[str, MidiNote]]:
-    """对同音高多模型音符执行 ``±30ms`` 一对一匹配（每簇内每模型至多贡献 1 个音符）。"""
-    items: list[tuple[float, str, MidiNote]] = []
-    for model_key, notes in notes_by_model.items():
-        for n in notes:
-            items.append((n.start, model_key, n))
-    items.sort(key=lambda x: x[0])
-
+    """对同音高多模型音符执行最小距离优先一对一二分匹配（每簇内每模型至多贡献 1 个音符）。"""
+    ordered_by_model: dict[str, list[MidiNote]] = {
+        k: sorted(ns, key=lambda n: n.start) for k, ns in notes_by_model.items() if ns
+    }
+    if not ordered_by_model:
+        return []
+    model_keys = sorted(ordered_by_model.keys())
+    assigned: dict[tuple[str, int], int] = {}
     clusters: list[dict[str, MidiNote]] = []
     cluster_anchors: list[float] = []
 
-    for start_t, model_key, note in items:
-        best_idx = -1
-        best_dist = match_tol_sec + 1e-9
-        # 仅与尚未拥有该 model_key 的最近簇匹配，确保同模型重复击键绝不合并
-        for idx in range(len(clusters) - 1, -1, -1):
-            anchor = cluster_anchors[idx]
-            if start_t - anchor > match_tol_sec:
-                break
-            if model_key in clusters[idx]:
-                continue
-            dist = abs(start_t - anchor)
-            if dist <= match_tol_sec and dist < best_dist:
-                best_dist = dist
-                best_idx = idx
-        if best_idx >= 0:
-            clusters[best_idx][model_key] = note
-            # 更新簇锚点为已匹配音符平均起点
-            cluster_anchors[best_idx] = sum(m.start for m in clusters[best_idx].values()) / len(clusters[best_idx])
-        else:
-            clusters.append({model_key: note})
-            cluster_anchors.append(start_t)
+    # 1) 全局最小时间差优先配对所有不同模型间的相邻候选对
+    cand_pairs: list[tuple[float, str, int, str, int]] = []
+    for i_m, ma in enumerate(model_keys):
+        la = ordered_by_model[ma]
+        for mb in model_keys[i_m + 1 :]:
+            lb = ordered_by_model[mb]
+            j_start = 0
+            for ia, na in enumerate(la):
+                while j_start < len(lb) and lb[j_start].start < na.start - match_tol_sec:
+                    j_start += 1
+                jb = j_start
+                while jb < len(lb) and lb[jb].start <= na.start + match_tol_sec:
+                    dist = abs(na.start - lb[jb].start)
+                    if dist <= match_tol_sec:
+                        cand_pairs.append((dist, ma, ia, mb, jb))
+                    jb += 1
+    cand_pairs.sort(key=lambda x: x[0])
 
+    for dist, ma, ia, mb, jb in cand_pairs:
+        ka = (ma, ia)
+        kb = (mb, jb)
+        ca = assigned.get(ka)
+        cb = assigned.get(kb)
+        na = ordered_by_model[ma][ia]
+        nb = ordered_by_model[mb][jb]
+        if ca is None and cb is None:
+            cid = len(clusters)
+            clusters.append({ma: na, mb: nb})
+            cluster_anchors.append((na.start + nb.start) * 0.5)
+            assigned[ka] = cid
+            assigned[kb] = cid
+        elif ca is not None and cb is None:
+            if mb not in clusters[ca] and abs(nb.start - cluster_anchors[ca]) <= match_tol_sec:
+                clusters[ca][mb] = nb
+                cluster_anchors[ca] = sum(m.start for m in clusters[ca].values()) / len(clusters[ca])
+                assigned[kb] = ca
+        elif cb is not None and ca is None:
+            if ma not in clusters[cb] and abs(na.start - cluster_anchors[cb]) <= match_tol_sec:
+                clusters[cb][ma] = na
+                cluster_anchors[cb] = sum(m.start for m in clusters[cb].values()) / len(clusters[cb])
+                assigned[ka] = cb
+
+    # 2) 收集未被配对的单模型音符为独立单票簇
+    for mk in model_keys:
+        for idx_n, n in enumerate(ordered_by_model[mk]):
+            if (mk, idx_n) not in assigned:
+                clusters.append({mk: n})
+                cluster_anchors.append(n.start)
+
+    clusters.sort(key=lambda cl: min(n.start for n in cl.values()))
     return clusters
 
 
@@ -286,8 +432,8 @@ def _fuse_cc64_majority(
     grid_sec: float = 0.02,
     min_hold_sec: float = 0.06,
 ) -> list[MidiControlChange]:
-    """CC64 延音踏板 20ms 时间栅格加权多数决 + 迟滞去抖。"""
-    active_models = list(cc_by_model.keys())
+    """CC64 延音踏板 20ms 时间栅格加权多数决 + 迟滞去抖（分母严格剔除不输出 CC64 的模型）。"""
+    active_models = [k for k in cc_by_model.keys() if k not in _NO_CC64_MODELS]
     if not active_models or duration <= 0.0:
         return []
     n_bins = max(1, int(math.ceil(duration / grid_sec)) + 1)
@@ -342,18 +488,15 @@ def fuse_piano_projects(
     audio_mono: np.ndarray | None = None,
     sample_rate: int = 16000,
     *,
-    match_tol_sec: float = 0.045,
+    match_tol_sec: float | None = None,
     weak_snr_threshold_db: float = 8.0,
     aria_led: bool | None = None,
+    source_name: str = "ensemble_pro",
+    project_name: str = "Ensemble Pro",
 ) -> MidiProject:
-    """极精共识融合纯函数入口（可直接单测）。
-
-    ``aria_led``：非钢琴独奏（管弦乐 / 多乐器）素材上 Transkun 与 ByteDance 只能转出很少音符，
-    共识投票会把 Aria-AMT 独有的真实音符误删（表现为漏音 / 和声残缺）。为 ``True`` 时对 Aria 单模型候选放宽准入；
-    ``None`` 时按各模型音符规模自动判定。
-    """
+    """极精共识融合纯函数入口（支持 Pro v2 三模型与 Ultra 四模型含 MuScriptor 防糊隔离）。"""
     if not model_projects:
-        return MidiProject(tracks=[MidiTrack(name="Acoustic Grand Piano", source="ensemble_pro")])
+        return MidiProject(tracks=[MidiTrack(name="Acoustic Grand Piano", source=source_name)], name=project_name)
 
     notes_by_model: dict[str, list[MidiNote]] = {}
     ccs_by_model: dict[str, list[MidiControlChange]] = {}
@@ -376,6 +519,8 @@ def fuse_piano_projects(
                     end=max(max(0.0, n.start - shift) + 0.02, n.end - shift),
                     pitch=n.pitch,
                     velocity=n.velocity,
+                    votes=n.votes,
+                    confidence=n.confidence,
                 )
                 for n in notes_by_model[k]
             ]
@@ -383,6 +528,8 @@ def fuse_piano_projects(
                 MidiControlChange(time=max(0.0, c.time - shift), number=c.number, value=c.value)
                 for c in ccs_by_model[k]
             ]
+
+    notes_by_model = _calibrate_velocities_by_median(notes_by_model, ref_key)
 
     spec = freqs = e_rel = e_f0 = e_f0_short = None
     hop_len = 160
@@ -411,35 +558,54 @@ def fuse_piano_projects(
     high_single_by_model: dict[str, int] = {k: 0 for k in notes_by_model}
 
     for pitch, p_map in by_pitch.items():
-        clusters = _cluster_pitch_notes(p_map, match_tol_sec=match_tol_sec)
+        eff_tol = _onset_tolerance(pitch, match_tol_sec)
+        clusters = _cluster_pitch_notes(p_map, match_tol_sec=eff_tol)
         for cluster in clusters:
             if len(cluster) >= 2:
                 w_sum = sum(_ENGINE_WEIGHTS.get(mk, 0.3) for mk in cluster)
                 st = sum(_ENGINE_WEIGHTS.get(mk, 0.3) * n.start for mk, n in cluster.items()) / w_sum
 
-                # 抗离群结束时刻融合：剔除单模型异常卡死长尾（如 >3x 中位数或 2 模型下 >4x 且 >4s）
-                durs = sorted(max(0.025, n.end - n.start) for n in cluster.values())
+                # 物理键长严格隔离：仅由输出物理键长的成员决定 end，绝不被烤入踏板的 MuScriptor 拉长
+                phys_items = [(mk, n) for mk, n in cluster.items() if mk not in _NO_PHYSICAL_DUR_MODELS]
+                dur_pool = phys_items if phys_items else list(cluster.items())
+
+                # 抗离群结束时刻融合：剔除单模型异常卡死长尾
+                durs = sorted(max(0.025, n.end - n.start) for _, n in dur_pool)
                 med_dur = durs[len(durs) // 2]
                 dur_cap = max(med_dur * 3.0, med_dur + 2.5)
                 inlier_items = [
                     (mk, n)
-                    for mk, n in cluster.items()
-                    if len(cluster) < 3 or (n.end - n.start) <= dur_cap
+                    for mk, n in dur_pool
+                    if len(dur_pool) < 3 or (n.end - n.start) <= dur_cap
                 ]
-                if len(cluster) == 2:
-                    ns_pair = list(cluster.values())
+                if len(dur_pool) == 2:
+                    ns_pair = [n for _, n in dur_pool]
                     d0 = ns_pair[0].end - ns_pair[0].start
                     d1 = ns_pair[1].end - ns_pair[1].start
                     if max(d0, d1) > 4.0 and max(d0, d1) > 4.0 * max(0.05, min(d0, d1)):
                         keep_n = ns_pair[0] if d0 <= d1 else ns_pair[1]
-                        inlier_items = [(mk, n) for mk, n in cluster.items() if n is keep_n]
+                        inlier_items = [(mk, n) for mk, n in dur_pool if n is keep_n]
                 if not inlier_items:
-                    inlier_items = list(cluster.items())
+                    inlier_items = list(dur_pool)
                 w_end_sum = sum(_ENGINE_WEIGHTS.get(mk, 0.3) for mk, _ in inlier_items)
                 en = sum(_ENGINE_WEIGHTS.get(mk, 0.3) * n.end for mk, n in inlier_items) / max(w_end_sum, 1e-6)
+                if not phys_items:
+                    en = _trim_acoustic_decay_tail(
+                        e_f0, pitch, st, en, sample_rate=sample_rate, hop_length=hop_len, hard_max_dur=3.2
+                    )
 
                 vel = int(round(sum(_ENGINE_WEIGHTS.get(mk, 0.3) * n.velocity for mk, n in cluster.items()) / w_sum))
-                fused = MidiNote(start=st, end=max(st + 0.020, en), pitch=pitch, velocity=vel)
+                vote_cnt = len(cluster)
+                denom = max(2, len(notes_by_model))
+                conf = round(min(1.0, float(vote_cnt) / float(denom)), 2)
+                fused = MidiNote(
+                    start=st,
+                    end=max(st + 0.020, en),
+                    pitch=pitch,
+                    velocity=vel,
+                    votes=vote_cnt,
+                    confidence=conf,
+                )
                 multi_notes.append(fused)
                 confirmed_by_pitch.setdefault(pitch, []).append(st)
             else:
@@ -582,11 +748,41 @@ def fuse_piano_projects(
                 else:
                     ok = snr_db >= eff_thresh and (jump_ratio >= 1.35 or rel_e >= 0.35)
             if ok:
-                kept_singles.append(cand)
+                trimmed_end = _trim_acoustic_decay_tail(
+                    e_f0,
+                    cand.pitch,
+                    cand.start,
+                    cand.end,
+                    sample_rate=sample_rate,
+                    hop_length=hop_len,
+                    hard_max_dur=(3.2 if mk in _NO_PHYSICAL_DUR_MODELS else None),
+                )
+                kept_singles.append(
+                    MidiNote(
+                        start=cand.start,
+                        end=trimmed_end,
+                        pitch=cand.pitch,
+                        velocity=cand.velocity,
+                        votes=1,
+                        confidence=0.45,
+                    )
+                )
         else:
             # 无波形回退（例如无音频纯 MIDI 单测）：保留高可靠模型且足够明确的音符
             if _PRIOR_RELIABILITY.get(mk, 0.7) >= 0.85 and cand.velocity >= 32:
-                kept_singles.append(cand)
+                fallback_end = (
+                    min(cand.end, cand.start + 3.2) if mk in _NO_PHYSICAL_DUR_MODELS else cand.end
+                )
+                kept_singles.append(
+                    MidiNote(
+                        start=cand.start,
+                        end=max(cand.start + 0.025, fallback_end),
+                        pitch=cand.pitch,
+                        velocity=cand.velocity,
+                        votes=1,
+                        confidence=0.45,
+                    )
+                )
 
     raw_fused = sorted(multi_notes + kept_singles, key=lambda n: (n.start, n.pitch))
     # 同音高 <=32ms 重复去重；>32ms 重击则修剪前音尾音防止内存态在后续后处理中被 merge_overlaps 吞音
@@ -597,10 +793,19 @@ def fuse_piano_projects(
         if prev is not None and (n.start - prev.start) <= 0.032:
             prev.end = max(prev.end, n.end)
             prev.velocity = max(prev.velocity, n.velocity)
+            prev.votes = max(prev.votes, n.votes)
+            prev.confidence = max(prev.confidence, n.confidence)
             continue
         if prev is not None and prev.end > n.start:
             prev.end = max(prev.start + 0.020, n.start)
-        copy_n = MidiNote(start=n.start, end=n.end, pitch=n.pitch, velocity=n.velocity)
+        copy_n = MidiNote(
+            start=n.start,
+            end=n.end,
+            pitch=n.pitch,
+            velocity=n.velocity,
+            votes=n.votes,
+            confidence=n.confidence,
+        )
         final_notes.append(copy_n)
         last_by_pitch[n.pitch] = copy_n
 
@@ -616,16 +821,54 @@ def fuse_piano_projects(
         notes=final_notes,
         control_changes=fused_ccs,
         program=0,
-        source="ensemble_pro",
+        source=source_name,
     )
     track.sort()
-    return MidiProject(tracks=[track], name="Ensemble Pro")
+    return MidiProject(tracks=[track], name=project_name)
+
+
+def select_ultra_muscriptor_member() -> str | None:
+    """按精度优先挑选本地已就绪的 1 个 MuScriptor 成员，供 Ensemble Ultra 纳入第 4 路高权起音投票。"""
+    from .muscriptor_engine import _is_muscriptor_package_installed  # noqa: PLC0415
+    from .muscriptor_gguf_engine import get_muscriptor_gguf_status  # noqa: PLC0415
+
+    ms_pkg_ok = _is_muscriptor_package_installed()
+    gguf_st: dict[str, Any] | None = None
+    for cand in _ULTRA_MUSCRIPTOR_PRIORITY:
+        if cand in ("muscriptor_large", "muscriptor_medium"):
+            if ms_pkg_ok and find_model_weight(cand) is not None:
+                return cand
+        else:
+            if gguf_st is None:
+                gguf_st = get_muscriptor_gguf_status()
+            if not gguf_st.get("binary_found"):
+                continue
+            var = "large" if cand.endswith("_large") else "medium"
+            var_ok = any(
+                v.get("variant") == var and v.get("ready")
+                for v in (gguf_st.get("variants") or [])
+            )
+            if var_ok:
+                return cand
+    return None
+
+
+def ensemble_ultra_status() -> dict[str, Any]:
+    """返回 Ensemble Ultra 四模型终极融合引擎的实时成员就绪状态。"""
+    base_ready = [k for k in _ENGINE_ORDER if find_model_weight(k) is not None]
+    ms_member = select_ultra_muscriptor_member()
+    return {
+        "ready": len(base_ready) >= 2 and ms_member is not None,
+        "base_ready": base_ready,
+        "selected_muscriptor": ms_member,
+        "priority": list(_ULTRA_MUSCRIPTOR_PRIORITY),
+    }
 
 
 class EnsembleProTranscriber:
-    """极精三模型串行融合转写器（RTX 5070 8GB 峰值 <= 3.5 GB）。"""
+    """极精三模型串行融合转写器（v2 · RTX 5070 8GB 峰值 <= 3.5 GB）。"""
 
-    name = "Ensemble Pro（极精融合）"
+    name = "Ensemble Pro v2（极精三模型）"
     key = "ensemble_pro"
 
     def __init__(self, model_manager: Any = None) -> None:
@@ -718,4 +961,127 @@ class EnsembleProTranscriber:
         )
         if progress_cb:
             progress_cb(1.0, "融合转写完成")
+        return fused
+
+
+class EnsembleUltraTranscriber:
+    """S+ 终极四模型融合转写器（Transkun + Aria + ByteDance + 本地最高规格 MuScriptor）。
+
+    严格执行物理键长与 CC64 分母防糊隔离：MuScriptor 仅参与高权起音与音高共识，绝不拉长物理键长或稀释 CC64。
+    """
+
+    name = "Ensemble Ultra（四模型终极融合）"
+    key = "ensemble_ultra"
+
+    def __init__(self, model_manager: Any = None) -> None:
+        from ..model_manager import default_model_manager  # noqa: PLC0415
+
+        self._mm = model_manager or default_model_manager()
+
+    def transcribe(
+        self,
+        audio_path: str | pathlib.Path,
+        out_path: str | pathlib.Path,
+        params: Any,
+        progress_cb: ProgressCb | None = None,
+        cancel_cb: CancelCb | None = None,
+    ) -> MidiProject:
+        from ..transcription import get_transcriber  # noqa: PLC0415
+
+        src = pathlib.Path(audio_path)
+        if not src.exists():
+            raise TranscriptionError(f"音频不存在：{src}")
+        out = pathlib.Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        base_ready = [k for k in _ENGINE_ORDER if find_model_weight(k) is not None]
+        if len(base_ready) < 2:
+            missing = [k for k in _ENGINE_ORDER if k not in base_ready]
+            raise ModelLoadError(
+                f"Ensemble Ultra 至少需要 2 个物理键长模型（当前 {base_ready}，缺少 {missing}），"
+                "请先在模型中心下载。"
+            )
+        ms_key = select_ultra_muscriptor_member()
+        if ms_key is None:
+            raise ModelLoadError(
+                "Ensemble Ultra 需要至少 1 个已就绪的 MuScriptor 成员"
+                "（MuScriptor Large/Medium 或 GGUF Large/Medium），请先在模型中心下载，或改用 Ensemble Pro v2。"
+            )
+
+        run_plan = [*base_ready, ms_key]
+        if progress_cb:
+            progress_cb(0.02, f"Ensemble Ultra 四模型串行启动：{', '.join(run_plan)}")
+
+        model_projects: dict[str, MidiProject] = {}
+        n_eng = len(run_plan)
+
+        with tempfile.TemporaryDirectory(prefix="omip_ensemble_ultra_") as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            for idx, eng_key in enumerate(run_plan):
+                if cancel_cb is not None and cancel_cb():
+                    raise TaskCancelled("用户取消转写")
+                base_frac = 0.05 + 0.82 * (idx / n_eng)
+                span_frac = 0.82 / n_eng
+
+                def _sub_prog(frac: float, stage: str, _b: float = base_frac, _s: float = span_frac, _k: str = eng_key) -> None:
+                    if progress_cb:
+                        progress_cb(_b + _s * max(0.0, min(1.0, frac)), f"[{_k}] {stage}")
+
+                sub_params = dataclasses.replace(params) if dataclasses.is_dataclass(params) else params
+                if eng_key == "transkun" and hasattr(sub_params, "segment_hop"):
+                    seg_sz = float(getattr(sub_params, "segment_size", 16.0))
+                    sub_params.segment_hop = max(float(sub_params.segment_hop), seg_sz * 0.5)
+
+                actual_trans_key = eng_key
+                unload_key = eng_key
+                if eng_key.startswith("muscriptor_gguf_"):
+                    actual_trans_key = "muscriptor_gguf"
+                    unload_key = "muscriptor_gguf"
+                    if hasattr(sub_params, "gguf_variant"):
+                        sub_params.gguf_variant = "large" if eng_key.endswith("_large") else "medium"
+                if eng_key.startswith("muscriptor") and hasattr(sub_params, "muscriptor_instruments"):
+                    sub_params.muscriptor_instruments = ("acoustic_piano",)
+
+                sub_out = tmp_root / f"{eng_key}.mid"
+                try:
+                    transcriber = get_transcriber(actual_trans_key, self._mm)
+                    proj = transcriber.transcribe(
+                        src, sub_out, sub_params, progress_cb=_sub_prog, cancel_cb=cancel_cb
+                    )
+                    model_projects[eng_key] = proj
+                finally:
+                    try:
+                        self._mm.unload(unload_key)
+                    except Exception:
+                        pass
+                    empty_cache()
+
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消转写")
+
+        if progress_cb:
+            progress_cb(0.90, "解码声学参考并执行四模型物理键长防糊融合")
+        try:
+            mono_data, sr = decode_float(src, sample_rate=16000, channels=1)
+            audio_mono = np.asarray(mono_data[0] if mono_data.ndim == 2 else mono_data, dtype=np.float32)
+        except Exception:
+            audio_mono = None
+            sr = 16000
+
+        fused = fuse_piano_projects(
+            model_projects,
+            audio_mono=audio_mono,
+            sample_rate=sr,
+            source_name="ensemble_ultra",
+            project_name=out.stem,
+        )
+        fused.save(out)
+        log.info(
+            "Ensemble Ultra 四模型融合完成（%s）：%d 音符, %d CC64",
+            "+".join(run_plan),
+            fused.note_count,
+            sum(len(t.control_changes) for t in fused.tracks),
+        )
+        if progress_cb:
+            progress_cb(1.0, "终极融合转写完成")
         return fused

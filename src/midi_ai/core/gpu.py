@@ -1,12 +1,16 @@
-"""GPU 状态查询与显存管理。
+"""GPU 状态查询与多厂商显存/算子管理（支持 NVIDIA CUDA / AMD ROCm / Intel XPU / CPU）。
 
-P0 只监控 + 释放，不做自动调度。所有函数在无 CUDA 环境下安全降级。
+所有函数在无独显、驱动不兼容或非本厂环境时安全降级到 CPU。
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+import os
+import re
 import threading
+from typing import Any
 
 from ..logging_setup import get_logger
 
@@ -16,6 +20,7 @@ log = get_logger("gpu")
 @dataclass
 class GpuStats:
     available: bool = False
+    backend: str = "cpu"  # "cuda" | "rocm" | "xpu" | "cpu"
     name: str = ""
     total_bytes: int = 0
     free_bytes: int = 0
@@ -42,9 +47,10 @@ class GpuStats:
 
     def describe(self) -> str:
         if not self.available:
-            return "CUDA 不可用（CPU 模式）"
+            return "GPU 不可用（CPU 模式）"
+        tag = self.backend.upper() if self.backend else "GPU"
         return (
-            f"{self.name} | 已用 {self.used_mib:.0f}/{self.total_mib:.0f} MiB | "
+            f"[{tag}] {self.name} | 已用 {self.used_mib:.0f}/{self.total_mib:.0f} MiB | "
             f"PyTorch 分配 {self.torch_allocated_mib:.0f} MiB / "
             f"预留 {self.torch_reserved_mib:.0f} MiB"
         )
@@ -54,7 +60,7 @@ class GpuStats:
         if not self.available:
             return "GPU 不可用 · CPU 模式"
         name = self.name
-        for prefix in ("NVIDIA GeForce ", "NVIDIA ", "GeForce "):
+        for prefix in ("NVIDIA GeForce ", "NVIDIA ", "GeForce ", "AMD Radeon ", "Intel(R) "):
             if name.startswith(prefix):
                 name = name[len(prefix):]
                 break
@@ -72,6 +78,116 @@ def _torch():
     return torch
 
 
+def detect_gpu_backend() -> str:
+    """探测当前 PyTorch 环境激活的硬件加速后端：``cuda`` / ``rocm`` / ``xpu`` / ``cpu``。"""
+    try:
+        torch = _torch()
+    except Exception:  # noqa: BLE001
+        return "cpu"
+    try:
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_available():
+            hip_ver = getattr(getattr(torch, "version", None), "hip", None)
+            return "rocm" if hip_ver else "cuda"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        xpu_mod = getattr(torch, "xpu", None)
+        if xpu_mod is not None and xpu_mod.is_available():
+            return "xpu"
+    except Exception:  # noqa: BLE001
+        pass
+    return "cpu"
+
+
+def device_type_of(device: Any) -> str:
+    """规范化提取 PyTorch 设备类型字符串（``cuda`` / ``xpu`` / ``cpu``）。"""
+    if device is None:
+        return "cpu"
+    text = str(getattr(device, "type", device) or "cpu").strip().lower()
+    if text.startswith("cuda") or text == "rocm":
+        return "cuda"
+    if text.startswith("xpu"):
+        return "xpu"
+    if ":" in text:
+        head = text.split(":", 1)[0]
+        if head in ("cuda", "xpu", "cpu"):
+            return head
+    return "cpu" if text in ("", "auto", "cpu") else text
+
+
+def is_gpu_device(device: Any) -> bool:
+    """判断设备是否为需要走 GPU 加速/显存释放路径的后端（CUDA / ROCm / Intel XPU）。"""
+    return device_type_of(device) in ("cuda", "xpu")
+
+
+def gpu_bf16_supported(device: Any = None) -> bool:
+    """安全判断当前或指定设备是否硬件支持 bfloat16。"""
+    try:
+        torch = _torch()
+    except Exception:  # noqa: BLE001
+        return False
+    dtype_dev = device_type_of(device) if device is not None else device_type_of(detect_gpu_backend())
+    try:
+        if dtype_dev == "cuda":
+            fn = getattr(getattr(torch, "cuda", None), "is_bf16_supported", None)
+            return bool(fn()) if callable(fn) else False
+        if dtype_dev == "xpu":
+            fn = getattr(getattr(torch, "xpu", None), "is_bf16_supported", None)
+            return bool(fn()) if callable(fn) else False
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def gpu_autocast(device: Any, dtype: Any = None, enabled: bool = True):
+    """统一的自动混合精度上下文（CUDA/ROCm/XPU 走 ``torch.amp.autocast``，CPU 降级 ``nullcontext``）。"""
+    dev_type = device_type_of(device)
+    if not enabled or dev_type not in ("cuda", "xpu"):
+        return nullcontext()
+    try:
+        torch = _torch()
+        amp = getattr(torch, "amp", None)
+        if amp is not None and hasattr(amp, "autocast"):
+            if dtype is not None:
+                return amp.autocast(device_type=dev_type, dtype=dtype, enabled=True)
+            return amp.autocast(device_type=dev_type, enabled=True)
+        if dev_type == "cuda" and hasattr(torch, "autocast"):
+            return torch.autocast("cuda", dtype=dtype, enabled=True) if dtype else torch.autocast("cuda", enabled=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return nullcontext()
+
+
+def gpu_autocast_disabled(device: Any):
+    """STFT / iSTFT / 复数算子专用的强制 FP32 保护上下文。"""
+    dev_type = device_type_of(device)
+    if dev_type not in ("cuda", "xpu"):
+        return nullcontext()
+    try:
+        torch = _torch()
+        amp = getattr(torch, "amp", None)
+        if amp is not None and hasattr(amp, "autocast"):
+            return amp.autocast(device_type=dev_type, enabled=False)
+        if dev_type == "cuda" and hasattr(torch, "autocast"):
+            return torch.autocast("cuda", enabled=False)
+    except Exception:  # noqa: BLE001
+        pass
+    return nullcontext()
+
+
+def gpu_synchronize(device: Any = None) -> None:
+    try:
+        torch = _torch()
+        dev_type = device_type_of(device) if device is not None else device_type_of(detect_gpu_backend())
+        if dev_type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elif dev_type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.synchronize()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------------------
 # CUDA 真实可用性探针
 # ---------------------------------------------------------------------------
@@ -87,7 +203,15 @@ def _torch():
 
 _CUDA_PROBE_CACHE: tuple[bool, str] | None = None
 _GPU_NAME_CACHE: str | None = None
+_ADAPTER_CACHE: list[str] | None = None
 _CUDA_PROBE_LOCK = threading.Lock()
+
+_OFFICIAL_ROCM_WIN_RE = re.compile(
+    r"RX\s*7\d{3}|RX\s*9\d{3}|Radeon\s+PRO\s+W7\d{3}|Radeon\s+8[89]0M|Radeon\s+80[56]0S|AI\s*Max",
+    re.IGNORECASE,
+)
+_NVIDIA_RE = re.compile(r"\b(?:NVIDIA|GeForce|Quadro|TITAN|GTX|RTX)\b", re.IGNORECASE)
+_AMD_RE = re.compile(r"\b(?:AMD|Radeon)\b", re.IGNORECASE)
 
 # 这些字样出现在异常文本里即判定为「PyTorch 未编译此显卡所需的算子」。
 _KERNEL_MISMATCH_HINTS = (
@@ -103,47 +227,125 @@ def is_cuda_probe_cached() -> bool:
     return _CUDA_PROBE_CACHE is not None
 
 
+def reset_adapter_cache() -> None:
+    """清空本机显示适配器名称缓存（供单测使用）。"""
+    global _ADAPTER_CACHE
+    with _CUDA_PROBE_LOCK:
+        _ADAPTER_CACHE = None
+
+
+def detect_display_adapters(force: bool = False) -> list[str]:
+    """零子进程读取本机显示适配器名称（Windows 注册表，带缓存）。"""
+    global _ADAPTER_CACHE
+    if not force and _ADAPTER_CACHE is not None:
+        return list(_ADAPTER_CACHE)
+    names: list[str] = []
+    if os.name == "nt":
+        try:
+            import winreg  # noqa: PLC0415
+
+            class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as sk:
+                            val, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                            desc = str(val or "").strip()
+                            if desc and desc not in names:
+                                names.append(desc)
+                    except OSError:
+                        continue
+        except Exception:  # noqa: BLE001
+            pass
+    _ADAPTER_CACHE = list(names)
+    return list(names)
+
+
+def detect_legacy_amd_gpu(adapters: list[str] | None = None) -> str:
+    """识别不被 Windows 官方 PyTorch ROCm 7.2 支持的老款 AMD 显卡（RX 6000 及更早）。"""
+    items = detect_display_adapters() if adapters is None else list(adapters)
+    if any(_NVIDIA_RE.search(n) for n in items):
+        return ""
+    for name in items:
+        if _AMD_RE.search(name) and not _OFFICIAL_ROCM_WIN_RE.search(name):
+            return name
+    return ""
+
+
+def probe_vulkan_available() -> bool:
+    """检测本机是否具备 Vulkan 运行库（支持老 A/I 卡 GGUF GPU 加速）。"""
+    import ctypes  # noqa: PLC0415
+
+    if os.name == "nt":
+        try:
+            ctypes.WinDLL("vulkan-1.dll")
+            return True
+        except OSError:
+            return False
+    for name in ("libvulkan.so.1", "libvulkan.so"):
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            continue
+    return False
+
+
 def reset_cuda_probe_cache() -> None:
     """清空 CUDA 探针与设备名缓存（测试或驱动切换后手动刷新用）。"""
-    global _CUDA_PROBE_CACHE, _GPU_NAME_CACHE
+    global _CUDA_PROBE_CACHE, _GPU_NAME_CACHE, _ADAPTER_CACHE
     with _CUDA_PROBE_LOCK:
         _CUDA_PROBE_CACHE = None
         _GPU_NAME_CACHE = None
+        _ADAPTER_CACHE = None
 
 
 def _cuda_failure_reason(exc: BaseException) -> str:
-    """把 CUDA 异常翻译成简短中文原因（供界面显示）。"""
+    """把 CUDA / ROCm / XPU 异常翻译成简短中文原因（供界面显示）。"""
     text = f"{type(exc).__name__}: {exc}"
     low = text.lower()
     if any(hint in low for hint in _KERNEL_MISMATCH_HINTS):
         return "显卡驱动与当前 PyTorch 的计算能力不匹配（缺少对应 sm_xx 算子）"
-    if "out of memory" in low:
+    if "ur_result_error_device_lost" in low or ("sycl" in low and "device_lost" in low):
+        return "Intel XPU 驱动内核重置或算子不兼容，已安全切换 CPU"
+    if "hiperror" in low or "rocfft" in low or "hip" in low and "no kernel" in low:
+        return "AMD ROCm 算子库与当前显卡不兼容，已安全切换 CPU"
+    if "out of memory" in low or "out_of_device_memory" in low:
         return "显存不足"
     if "driver" in low and ("insufficient" in low or "version" in low):
-        return "NVIDIA 驱动版本过低，无法支持当前 CUDA 运行时"
+        return "显卡驱动版本过低，无法支持当前 GPU 运行时"
     if "cuda" in low or "nvml" in low:
         return "CUDA 初始化或运算失败"
+    if "xpu" in low or "sycl" in low or "level_zero" in low:
+        return "Intel XPU 初始化或运算失败"
     return "GPU 运算异常"
 
 
-def probe_cuda_usable() -> tuple[bool, str]:
-    """带缓存的 CUDA 真实可用性探针。
+def probe_gpu_usable(force: bool = False) -> tuple[bool, str]:
+    """带缓存的多厂商 GPU 真实可用性探针（CUDA / ROCm / Intel XPU）。
 
-    不仅检查 ``torch.cuda.is_available()``，还在 CUDA 上实跑极简张量运算与
-    ``torch.fft.rfft`` 频谱算子；捕获 ``no kernel image is available`` 等
-    驱动 / 计算能力不兼容异常。
-
-    返回 ``(True, "")`` 表示 GPU 可安全使用；否则 ``(False, 可读中文原因)``。
+    实跑 FP32 矩阵乘 + ``torch.fft.rfft`` + ``torch.stft/istft``；
+    捕获驱动 / 计算能力不匹配、oneMKL FFT / SYCL / HIP 运行异常并安全回退 CPU。
     """
     global _CUDA_PROBE_CACHE
-    cached = _CUDA_PROBE_CACHE
-    if cached is not None:
-        return cached
-
-    with _CUDA_PROBE_LOCK:
+    if not force:
         cached = _CUDA_PROBE_CACHE
         if cached is not None:
             return cached
+
+    with _CUDA_PROBE_LOCK:
+        if not force:
+            cached = _CUDA_PROBE_CACHE
+            if cached is not None:
+                return cached
 
         try:
             torch = _torch()
@@ -154,29 +356,35 @@ def probe_cuda_usable() -> tuple[bool, str]:
             )
             return _CUDA_PROBE_CACHE
 
+        backend = detect_gpu_backend()
+        if backend == "cpu":
+            _CUDA_PROBE_CACHE = (
+                False,
+                "未检测到可用的 GPU 加速卡或对应驱动（CUDA / ROCm / Intel XPU）",
+            )
+            return _CUDA_PROBE_CACHE
+
+        probe_dev = "xpu" if backend == "xpu" else "cuda"
         try:
-            if not torch.cuda.is_available():
-                _CUDA_PROBE_CACHE = (
-                    False,
-                    "未检测到可用的 NVIDIA 独立显卡或 CUDA 驱动",
-                )
-                return _CUDA_PROBE_CACHE
-            # 实跑：矩阵乘覆盖通用 SM 算子，rfft 覆盖 cuFFT 绑定；
-            # 两者都会在实际 launch kernel 时才暴露「没有可用 kernel image」。
-            a = torch.randn(64, 64, device="cuda")
+            # 实跑：矩阵乘 + rfft + stft/istft（XPU oneMKL FFT / ROCm / CUDA 核心链路一次过检）
+            a = torch.randn(64, 64, device=probe_dev)
             _ = float((a @ a).sum().item())
-            spec = torch.fft.rfft(torch.randn(256, device="cuda"))
+            spec = torch.fft.rfft(torch.randn(256, device=probe_dev))
             _ = float(spec.abs().sum().item())
-            torch.cuda.synchronize()
+            if hasattr(torch, "stft") and hasattr(torch, "hann_window"):
+                win = torch.hann_window(256, device=probe_dev)
+                wav = torch.randn(512, device=probe_dev)
+                stft_out = torch.stft(wav, n_fft=256, hop_length=64, window=win, return_complex=True)
+                _ = float(stft_out.abs().sum().item())
+                if hasattr(torch, "istft"):
+                    inv = torch.istft(stft_out, n_fft=256, hop_length=64, window=win, length=512)
+                    _ = float(inv.abs().sum().item())
+            gpu_synchronize(probe_dev)
         except Exception as exc:  # noqa: BLE001
             reason = _cuda_failure_reason(exc)
-            log.warning("CUDA 探针失败，自动回退 CPU：%s（%s）", reason, exc)
+            log.warning("%s 探针失败，自动回退 CPU：%s（%s）", backend.upper(), reason, exc)
             if is_oom_error(exc):
-                # 瞬时 OOM 可能是其他进程短暂占用导致，不永久锁死在 CPU Cache 中
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:  # noqa: BLE001
-                    pass
+                empty_cache()
                 return False, reason
             _CUDA_PROBE_CACHE = (False, reason)
             return _CUDA_PROBE_CACHE
@@ -185,20 +393,46 @@ def probe_cuda_usable() -> tuple[bool, str]:
         return _CUDA_PROBE_CACHE
 
 
+def probe_cuda_usable() -> tuple[bool, str]:
+    """向后兼容别名：等同于 ``probe_gpu_usable()``。"""
+    return probe_gpu_usable()
+
+
 def resolve_device(requested: str = "auto") -> tuple[str, str]:
     """把用户选择的设备解析为实际可用设备，返回 ``(device, note)``。
 
-    - ``auto``：探针通过 → ``cuda``；失败 → ``cpu`` + 中文原因。
-    - ``cuda`` / ``cuda:N``：探针失败同样无感回退 ``cpu``（旧驱动不再直接崩）。
+    - ``auto``：探针通过 → 按真实激活后端返回 ``cuda`` 或 ``xpu``；失败 → ``cpu`` + 中文原因。
+    - ``cuda`` / ``xpu``：探针通过且后端匹配 → 返回；否则无感回退 ``cpu``。
     - ``cpu`` / 其他：原样返回，``note`` 为空。
     """
     req = (requested or "auto").strip().lower()
-    if req not in ("auto", "cuda") and not req.startswith("cuda:"):
+    if req == "rocm":
+        req = "cuda"
+    if req not in ("auto", "cuda", "xpu") and not req.startswith(("cuda:", "xpu:")):
         return req, ""
+
     ok, reason = probe_cuda_usable()
-    if ok:
-        return (req if req.startswith("cuda:") else "cuda"), ""
-    return "cpu", (reason or "CUDA 不可用")
+    if not ok:
+        return "cpu", (reason or "GPU 不可用")
+
+    backend = detect_gpu_backend()
+    active_type = "xpu" if backend == "xpu" else ("cuda" if backend in ("cuda", "rocm") else "cpu")
+    if active_type == "cpu":
+        return "cpu", (reason or "GPU 不可用")
+
+    if req == "auto":
+        return active_type, ""
+
+    req_type = device_type_of(req)
+    if req_type != active_type:
+        return "cpu", f"所选设备 {req} 与当前激活后端 {backend.upper()} 不匹配"
+    return req, ""
+
+
+def best_device_str() -> str:
+    """快捷返回当前推荐可用计算设备（``cuda`` / ``xpu`` / ``cpu``）。"""
+    dev, _ = resolve_device("auto")
+    return dev
 
 
 # 显存分级档位：按总显存划分（扣掉 Windows 桌面与 CUDA 上下文约 1.0–1.5 GB 后
@@ -235,17 +469,17 @@ TIER_BUNDLES: dict[str, dict] = {
     },
     "6g": {
         "title": "6G 显存",
-        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_6s"),
-        "separation_model": "bs_roformer_6s",
-        "size_hint": "约 1.36 GB",
-        "summary": "推荐安装：Ensemble Pro 三模型融合 + BS-RoFormer 旗舰 6 轨分离。",
+        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_hyperace", "bs_roformer_6s"),
+        "separation_model": "bs_roformer_hyperace_2stage",
+        "size_hint": "约 1.64 GB",
+        "summary": "推荐安装：Ensemble Pro 三模型融合 + HyperACE v2 & BS-RoFormer 6 轨两阶段超净分离。",
     },
     "8g": {
         "title": "8G 及以上显存",
-        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_6s", "bs_roformer_4s"),
-        "separation_model": "bs_roformer_6s",
-        "size_hint": "约 1.89 GB",
-        "summary": "推荐安装：Ensemble Pro 三模型极精融合 + BS-RoFormer 6 轨 & 4 轨双旗舰分离。",
+        "models": ("transkun", "aria_amt", "bytedance_hr", "bs_roformer_hyperace", "bs_roformer_6s", "bs_roformer_resurrection"),
+        "separation_model": "bs_roformer_hyperace_2stage",
+        "size_hint": "约 1.83 GB",
+        "summary": "推荐安装：Ensemble Pro 极精融合 + HyperACE v2 两阶段 6 轨（主力）与 Resurrection（难啃混音备选）。",
     },
 }
 
@@ -265,6 +499,12 @@ _OOM_HINTS = (
     "not enough memory",
     "failed to allocate memory",
     "bfcarena",
+    "xpu out of memory",
+    "sycl",
+    "ur_result_error_out_of_resources",
+    "ur_result_error_out_of_device_memory",
+    "hip out of memory",
+    "hiperroroutofmemory",
 )
 
 
@@ -292,12 +532,14 @@ def vram_tier_for_bytes(total_bytes: int, cuda_ok: bool = True) -> str:
 
 
 def is_oom_error(exc: BaseException) -> bool:
-    """判断异常是否为 CUDA / ONNX Runtime 显存不足（OOM）。"""
+    """判断异常是否为 CUDA / ROCm / Intel XPU / ONNX 显存不足（OOM）。"""
     try:
         torch = _torch()
-        oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
-        if oom_cls is not None and isinstance(exc, oom_cls):
-            return True
+        for ns_name in ("cuda", "xpu"):
+            ns = getattr(torch, ns_name, None)
+            oom_cls = getattr(ns, "OutOfMemoryError", None) if ns is not None else None
+            if oom_cls is not None and isinstance(exc, oom_cls):
+                return True
     except Exception:  # noqa: BLE001
         pass
     cur: BaseException | None = exc
@@ -305,6 +547,10 @@ def is_oom_error(exc: BaseException) -> bool:
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         low = f"{type(cur).__name__}: {cur}".lower()
+        # 避免普通 "sycl ..." 非 OOM 报错误判，需与内存关键字联合或明确 OOM hint
+        if "sycl" in low and not any(k in low for k in ("memory", "out_of_resources", "alloc")):
+            cur = cur.__cause__ or cur.__context__
+            continue
         if any(hint in low for hint in _OOM_HINTS):
             return True
         cur = cur.__cause__ or cur.__context__
@@ -314,11 +560,12 @@ def is_oom_error(exc: BaseException) -> bool:
 def recommend_vram_tier(requested: str = "auto") -> dict:
     """读取本机硬件并返回结构化显存分档推荐信息。"""
     device, note = resolve_device(requested)
-    if device != "cuda":
+    if not is_gpu_device(device):
         return {
             "tier": "cpu",
             "tier_label": VRAM_TIER_LABELS["cpu"],
             "device": "cpu",
+            "backend": "cpu",
             "gpu_name": "",
             "total_gib": 0.0,
             "free_gib": 0.0,
@@ -326,11 +573,13 @@ def recommend_vram_tier(requested: str = "auto") -> dict:
         }
     stats = gpu_stats()
     tier = vram_tier_for_bytes(stats.total_bytes, cuda_ok=stats.available)
+    eff_dev = device_type_of(device)
     return {
         "tier": tier,
         "tier_label": VRAM_TIER_LABELS[tier],
-        "device": "cuda" if stats.available else "cpu",
-        "gpu_name": stats.name or "NVIDIA GPU",
+        "device": eff_dev if stats.available else "cpu",
+        "backend": stats.backend if stats.available else "cpu",
+        "gpu_name": stats.name or f"{stats.backend.upper()} GPU",
         "total_gib": stats.total_bytes / (1024 ** 3) if stats.total_bytes else 0.0,
         "free_gib": stats.free_bytes / (1024 ** 3) if stats.free_bytes else 0.0,
         "note": note,
@@ -348,9 +597,15 @@ def _cached_gpu_name() -> str:
             return cached
         try:
             torch = _torch()
-            if torch.cuda.is_available():
+            backend = detect_gpu_backend()
+            if backend in ("cuda", "rocm") and torch.cuda.is_available():
                 _GPU_NAME_CACHE = torch.cuda.get_device_name(0) or ""
                 return _GPU_NAME_CACHE
+            if backend == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+                fn = getattr(torch.xpu, "get_device_name", None)
+                if callable(fn):
+                    _GPU_NAME_CACHE = str(fn(0) or "")
+                    return _GPU_NAME_CACHE
         except Exception:  # noqa: BLE001
             pass
     return ""
@@ -362,19 +617,20 @@ def hardware_tier_summary(
     """模型页顶部使用的硬件摘要（简明自然，不堆砌术语）。"""
     if info is None:
         info = recommend_vram_tier(requested)
-    if info["device"] == "cuda":
-        name = info["gpu_name"]
+    if is_gpu_device(info.get("device")):
+        name = str(info.get("gpu_name") or "")
         for prefix in ("NVIDIA GeForce ", "NVIDIA ", "GeForce "):
             if name.startswith(prefix):
                 name = name[len(prefix):]
                 break
+        backend_tag = str(info.get("backend") or "gpu").upper()
         return (
-            f"当前显卡：{name} · {info['total_gib']:.1f} GB 显存"
+            f"当前显卡 [{backend_tag}]：{name} · {info['total_gib']:.1f} GB 显存"
             f"（可用 {info['free_gib']:.1f} GB）"
         )
     if info["note"]:
         return f"当前设备：CPU（{info['note']}，已自动切换）"
-    return "当前设备：CPU（无独立显卡）"
+    return "当前设备：CPU（无可用独显 / 老 A·I 卡可用 GGUF Vulkan 加速）"
 
 
 def recommended_demucs_segment(
@@ -382,23 +638,23 @@ def recommended_demucs_segment(
     free_bytes: int | None = None,
 ) -> float | None:
     """空闲显存偏低时自动缩小 Demucs 切片长度，降低峰值显存。"""
-    if not (device or "").lower().startswith("cuda"):
+    if not is_gpu_device(device):
         return None
     if free_bytes is None:
         stats = gpu_stats()
         if not stats.available:
             return None
         free_bytes = stats.free_bytes
-    if free_bytes < int(3.0 * (1024 ** 3)):
+    if free_bytes > 0 and free_bytes < int(3.0 * (1024 ** 3)):
         return 4.5
     return None
 
 
 def current_device_label(requested: str = "auto") -> str:
-    """界面用的「当前设备」一行文案（显卡名走缓存，不再反复抢 CUDA 显存查询锁）。"""
+    """界面用的「当前设备」一行文案（显卡名走缓存，不再反复抢显存查询锁）。"""
     device, note = resolve_device(requested)
-    if device == "cuda":
-        name = _cached_gpu_name() or "NVIDIA GPU"
+    if is_gpu_device(device):
+        name = _cached_gpu_name() or f"{detect_gpu_backend().upper()} GPU"
         return f"当前设备：GPU · {name}"
     if note:
         return f"当前设备：CPU（{note}，已自动切换）"
@@ -412,26 +668,70 @@ def gpu_stats() -> GpuStats:
     except Exception:
         return stats
 
-    if not torch.cuda.is_available():
+    backend = detect_gpu_backend()
+    if backend == "cpu":
         return stats
 
     global _GPU_NAME_CACHE
     try:
-        cnt = int(torch.cuda.device_count())
-        if cnt <= 0:
-            return stats
-        name = torch.cuda.get_device_name(0)
-        free, total = torch.cuda.mem_get_info(0)
-        stats.available = True
-        stats.device_count = cnt
-        stats.name = name
-        if name and _GPU_NAME_CACHE is None:
-            _GPU_NAME_CACHE = name
-        stats.total_bytes = int(total)
-        stats.free_bytes = int(free)
-        stats.used_bytes = int(total - free)
-        stats.torch_allocated_bytes = int(torch.cuda.memory_allocated(0))
-        stats.torch_reserved_bytes = int(torch.cuda.memory_reserved(0))
+        if backend in ("cuda", "rocm") and torch.cuda.is_available():
+            cnt = int(torch.cuda.device_count())
+            if cnt <= 0:
+                return stats
+            name = torch.cuda.get_device_name(0)
+            free, total = torch.cuda.mem_get_info(0)
+            stats.available = True
+            stats.backend = backend
+            stats.device_count = cnt
+            stats.name = name
+            if name and _GPU_NAME_CACHE is None:
+                _GPU_NAME_CACHE = name
+            stats.total_bytes = int(total)
+            stats.free_bytes = int(free)
+            stats.used_bytes = int(total - free)
+            stats.torch_allocated_bytes = int(torch.cuda.memory_allocated(0))
+            stats.torch_reserved_bytes = int(torch.cuda.memory_reserved(0))
+        elif backend == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            xpu = torch.xpu
+            cnt = int(xpu.device_count()) if hasattr(xpu, "device_count") else 1
+            if cnt <= 0:
+                return stats
+            name_fn = getattr(xpu, "get_device_name", None)
+            name = str(name_fn(0) if callable(name_fn) else "Intel XPU GPU")
+            total = 0
+            free = 0
+            mem_info_fn = getattr(xpu, "mem_get_info", None)
+            if callable(mem_info_fn):
+                try:
+                    f_val, t_val = mem_info_fn(0)
+                    free, total = int(f_val), int(t_val)
+                except Exception:
+                    total = 0
+            if total <= 0:
+                props_fn = getattr(xpu, "get_device_properties", None)
+                if callable(props_fn):
+                    try:
+                        props = props_fn(0)
+                        total = int(getattr(props, "total_memory", 0) or 0)
+                    except Exception:
+                        total = 0
+            alloc_fn = getattr(xpu, "memory_allocated", None)
+            res_fn = getattr(xpu, "memory_reserved", None)
+            alloc_b = int(alloc_fn(0)) if callable(alloc_fn) else 0
+            res_b = int(res_fn(0)) if callable(res_fn) else 0
+            if total > 0 and free <= 0:
+                free = max(0, total - max(alloc_b, res_b))
+            stats.available = True
+            stats.backend = "xpu"
+            stats.device_count = cnt
+            stats.name = name
+            if name and _GPU_NAME_CACHE is None:
+                _GPU_NAME_CACHE = name
+            stats.total_bytes = total
+            stats.free_bytes = free
+            stats.used_bytes = max(0, total - free) if total > 0 else alloc_b
+            stats.torch_allocated_bytes = alloc_b
+            stats.torch_reserved_bytes = res_b
     except Exception:
         stats = GpuStats()
         log.debug("GPU 状态读取失败", exc_info=True)
@@ -441,8 +741,12 @@ def gpu_stats() -> GpuStats:
 def empty_cache() -> None:
     try:
         torch = _torch()
-        if torch.cuda.is_available():
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            fn = getattr(torch.xpu, "empty_cache", None)
+            if callable(fn):
+                fn()
     except Exception:
         log.debug("empty_cache 失败", exc_info=True)
 
@@ -450,8 +754,12 @@ def empty_cache() -> None:
 def reset_peak_memory() -> None:
     try:
         torch = _torch()
-        if torch.cuda.is_available():
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats(0)
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            fn = getattr(torch.xpu, "reset_peak_memory_stats", None)
+            if callable(fn):
+                fn(0)
     except Exception:
         pass
 
@@ -461,9 +769,46 @@ def device_name() -> str:
     return stats.name if stats.available else "CPU"
 
 
+def system_memory_info() -> dict[str, float]:
+    """零子进程读取本机系统物理内存总量与可用量（GiB）。"""
+    if os.name == "nt":
+        try:
+            import ctypes  # noqa: PLC0415
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                gib = float(1024 ** 3)
+                return {
+                    "total_gib": round(float(stat.ullTotalPhys) / gib, 2),
+                    "free_gib": round(float(stat.ullAvailPhys) / gib, 2),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+    return {"total_gib": 0.0, "free_gib": 0.0}
+
+
 def cuda_device_count() -> int:
     try:
         torch = _torch()
-        return torch.cuda.device_count() if torch.cuda.is_available() else 0
+        backend = detect_gpu_backend()
+        if backend in ("cuda", "rocm") and torch.cuda.is_available():
+            return int(torch.cuda.device_count())
+        if backend == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            return int(torch.xpu.device_count())
+        return 0
     except Exception:
         return 0

@@ -6,7 +6,7 @@
 #       -GpuProfile cu128 -Mirror cn -InstallOnly
 #
 # 参数：
-#   -GpuProfile  cu128 | cu124 | cpu | auto   显卡档位（auto 自动探测）
+#   -GpuProfile  cu128 | cu124 | rocm | xpu | cpu | auto   显卡档位（auto 自动探测）
 #   -Mirror      cn | official                下载源（cn = 国内加速镜像）
 #   -InstallOnly                           只配置环境，不启动主程序
 #   -Reconfigure                            强制按所选档重装 torch / torchaudio
@@ -38,7 +38,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('cu128', 'cu124', 'cpu', 'auto')]
+    [ValidateSet('cu128', 'cu124', 'rocm', 'xpu', 'cpu', 'auto')]
     [string]$GpuProfile = 'auto',
 
     [ValidateSet('cn', 'official')]
@@ -48,7 +48,10 @@ param(
 
     [switch]$Reconfigure,
 
-    [switch]$IncrementalUpdate
+    [switch]$IncrementalUpdate,
+
+    [ValidateSet('auto', 'zh-CN', 'zh-TW', 'en', 'ja', 'ru')]
+    [string]$Lang = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +72,123 @@ $root = Split-Path -Parent $scriptDir
 $venv = Join-Path $root '.venv'
 $venvPython = Join-Path $venv 'Scripts\python.exe'
 $checkScript = Join-Path $scriptDir 'check_env.py'
+
+# ---------------------------------------------------------------- 多语言提示
+function Resolve-SetupLang {
+    param([string]$Requested)
+    if ($Requested -and $Requested -ne 'auto') { return $Requested }
+    $settingsFile = Join-Path $root '.user_data\settings.json'
+    if (Test-Path -LiteralPath $settingsFile) {
+        try {
+            $cfg = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+            if ($cfg -and $cfg.language -in @('zh-CN', 'zh-TW', 'en', 'ja', 'ru')) {
+                return [string]$cfg.language
+            }
+        } catch { }
+    }
+    try {
+        $uiName = [System.Globalization.CultureInfo]::CurrentUICulture.Name.ToLowerInvariant()
+        if ($uiName -match '^zh-(tw|hk|mo|hant)') { return 'zh-TW' }
+        if ($uiName -match '^zh') { return 'zh-CN' }
+        if ($uiName -match '^ja') { return 'ja' }
+        if ($uiName -match '^ru') { return 'ru' }
+        if ($uiName -match '^en') { return 'en' }
+    } catch { }
+    return 'zh-CN'
+}
+
+$script:SetupLang = Resolve-SetupLang $Lang
+
+$script:SetupMsgs = @{
+    'zh-CN' = @{
+        'rocm_win10'       = '检测到 AMD RDNA 3/4 显卡（{0}），但当前系统为 Windows 10（ROCm 仅支持 Win11），已安全切换纯 CPU 模式。'
+        'legacy_amd'       = '检测到 AMD RX 6000 或更早显卡（{0}）：Windows 官方 ROCm 7.2 仅支持 RX 7000/9000，已切换通用 CPU 模式。'
+        'fallback_cpu_tip' = '未匹配 CUDA/ROCm/XPU，将使用通用 CPU 模式。'
+        'dl_banner_title'  = '  正在下载显卡加速运行库（约 3.0 GB，支持断点续传）'
+        'dl_banner_sub'    = '  下方将实时显示进度与网速；中途关闭窗口可从断点继续。'
+        'gpu_fallback_cpu' = '实验性 {0} 加速运行库安装或校验未通过，自动降级为纯 CPU 版本保底安装（之后可在开始菜单“切换显卡或修复环境”重试）。'
+        'torch_ok'         = 'torch 栈安装完成，档位 {0} 校验通过。'
+        'torch_fail'       = 'torch / torchaudio 安装失败或版本不匹配（档位 {0}）。已尝试主源与备用源，请检查网络后重试，或改用 -Mirror official。'
+        'torch_fail_cpu'   = '纯 CPU 版 torch / torchaudio 兜底安装失败，请检查网络连接后重试或改用 -Mirror official。'
+        'recheck_start'    = '复验依赖完整性…'
+        'recheck_fail'     = '复验仍未通过，环境未就绪。'
+        'env_ready'        = '环境就绪：{0} 项依赖全部满足版本约束。'
+        'launching_app'    = '启动 omip'
+    }
+    'zh-TW' = @{
+        'rocm_win10'       = '偵測到 AMD RDNA 3/4 顯示卡（{0}），但目前為 Windows 10（ROCm 僅支援 Win11），已安全切換純 CPU 模式。'
+        'legacy_amd'       = '偵測到 AMD RX 6000 或更早顯示卡（{0}）：Windows 官方 ROCm 7.2 僅支援 RX 7000/9000，已切換通用 CPU 模式。'
+        'fallback_cpu_tip' = '未符合 CUDA/ROCm/XPU，將使用通用 CPU 模式。'
+        'dl_banner_title'  = '  正在下載顯示卡加速執行庫（約 3.0 GB，支援斷點續傳）'
+        'dl_banner_sub'    = '  下方將即時顯示進度與網速；中途關閉視窗可從斷點繼續。'
+        'gpu_fallback_cpu' = '實驗性 {0} 加速環境安裝或驗證失敗，已自動降級為純 CPU 版保底安裝（稍後可在開始功能表重新切換）。'
+        'torch_ok'         = 'torch 堆疊安裝完成，檔位 {0} 驗證通過。'
+        'torch_fail'       = 'torch / torchaudio 安裝失敗（檔位 {0}）。請檢查網路後重試，或改用 -Mirror official。'
+        'torch_fail_cpu'   = '純 CPU 版 torch / torchaudio 備援安裝失敗，請檢查網路連線後重試。'
+        'recheck_start'    = '正在複驗相依套件完整性…'
+        'recheck_fail'     = '複驗仍未通過，執行環境尚未就緒。'
+        'env_ready'        = '環境就緒：{0} 項相依套件已全部滿足版本限制。'
+        'launching_app'    = '啟動 omip'
+    }
+    'en' = @{
+        'rocm_win10'       = 'Detected AMD RDNA 3/4 GPU ({0}) on Windows 10 (ROCm requires Windows 11); switched safely to CPU mode.'
+        'legacy_amd'       = 'Detected older AMD GPU ({0}): Windows PyTorch ROCm 7.2 only supports RX 7000/9000; using CPU mode.'
+        'fallback_cpu_tip' = 'No CUDA/ROCm/XPU profile matched; falling back to universal CPU mode.'
+        'dl_banner_title'  = '  Downloading GPU acceleration runtime (~3.0 GB, resume supported)'
+        'dl_banner_sub'    = '  Live progress is shown below; closing the window resumes from breakpoint next time.'
+        'gpu_fallback_cpu' = 'Experimental {0} stack failed to install or verify; falling back to universal CPU mode (you can retry later from Start Menu).'
+        'torch_ok'         = 'PyTorch stack ready and verified for profile: {0}.'
+        'torch_fail'       = 'Failed to install torch/torchaudio for profile {0}. Check network and retry, or try -Mirror official.'
+        'torch_fail_cpu'   = 'CPU fallback installation for torch/torchaudio also failed. Please check your network connection.'
+        'recheck_start'    = 'Verifying environment dependencies...'
+        'recheck_fail'     = 'Verification failed; environment is incomplete.'
+        'env_ready'        = 'Environment ready: {0} required packages verified.'
+        'launching_app'    = 'Launching omip'
+    }
+    'ja' = @{
+        'rocm_win10'       = 'AMD RDNA 3/4 GPU ({0}) を検出しましたが Windows 10 環境のため (ROCm は Win11 必須)、安全のため CPU モードへ切り替えました。'
+        'legacy_amd'       = '旧世代 AMD GPU ({0}) を検出しました。Windows 版 ROCm 7.2 は RX 7000/9000 のみ対応のため CPU モードを使用します。'
+        'fallback_cpu_tip' = 'CUDA/ROCm/XPU 対象 GPU が見つからないため CPU モードを使用します。'
+        'dl_banner_title'  = '  GPU アクセラレーション ライブラリをダウンロード中 (約 3.0 GB・レジューム対応)'
+        'dl_banner_sub'    = '  下部に進捗と速度が表示されます。中断しても次回続きから再開します。'
+        'gpu_fallback_cpu' = '実験的プロファイル {0} の導入または検証に失敗したため、汎用 CPU モードへ自動フォールバックします。'
+        'torch_ok'         = 'PyTorch の導入と検証が完了しました (プロファイル: {0})。'
+        'torch_fail'       = 'torch/torchaudio の導入に失敗しました ({0})。ネットワークを確認して再試行してください。'
+        'torch_fail_cpu'   = 'CPU フォールバック版の torch/torchaudio 導入にも失敗しました。ネットワークをご確認ください。'
+        'recheck_start'    = '依存関係の整合性を再検証しています…'
+        'recheck_fail'     = '再検証に失敗しました。環境が整っていません。'
+        'env_ready'        = '環境の準備が完了しました ({0} 個のパッケージを確認済み)。'
+        'launching_app'    = 'omip を起動しています'
+    }
+    'ru' = @{
+        'rocm_win10'       = 'Обнаружена AMD RDNA 3/4 ({0}) на Windows 10 (ROCm требует Win11); безопасно выбран режим CPU.'
+        'legacy_amd'       = 'Обнаружена более старая AMD GPU ({0}): ROCm 7.2 на Windows поддерживает только RX 7000/9000; используется CPU.'
+        'fallback_cpu_tip' = 'Поддерживаемый CUDA/ROCm/XPU не найден; используется универсальный режим CPU.'
+        'dl_banner_title'  = '  Загрузка библиотек GPU-ускорения (~3.0 ГБ, с докачкой)'
+        'dl_banner_sub'    = '  Ниже отображается прогресс; при закрытии окна загрузка продолжится с места остановки.'
+        'gpu_fallback_cpu' = 'Экспериментальный профиль {0} не установился или не прошёл проверку; выполнен автоматический откат на CPU.'
+        'torch_ok'         = 'PyTorch установлен и проверен для профиля: {0}.'
+        'torch_fail'       = 'Не удалось установить torch/torchaudio для профиля {0}. Проверьте сеть и повторите попытку.'
+        'torch_fail_cpu'   = 'Резервная установка CPU-версии torch/torchaudio также не удалась. Проверьте подключение к сети.'
+        'recheck_start'    = 'Повторная проверка зависимостей…'
+        'recheck_fail'     = 'Проверка не пройдена; среда не готова.'
+        'env_ready'        = 'Среда готова: все {0} зависимостей проверены.'
+        'launching_app'    = 'Запуск omip'
+    }
+}
+
+function Get-Msg {
+    param([string]$Key, [object[]]$FmtArgs = @())
+    $langDict = $script:SetupMsgs[$script:SetupLang]
+    if (-not $langDict) { $langDict = $script:SetupMsgs['zh-CN'] }
+    $tpl = $langDict[$Key]
+    if (-not $tpl) { $tpl = $script:SetupMsgs['zh-CN'][$Key] }
+    if (-not $tpl) { return $Key }
+    if ($FmtArgs -and $FmtArgs.Count -gt 0) {
+        return ($tpl -f $FmtArgs)
+    }
+    return $tpl
+}
 
 # ---------------------------------------------------------------- 日志
 # 用 Start-Transcript 把整段控制台输出（含 uv / curl 的实时进度条与网速）
@@ -241,7 +361,8 @@ $pypiIndex = $pypiIndexes[0]
 # CUDA wheel 专用索引（与上面的 PyPI 索引分开，避免 CPU wheel 混入）
 $torchIndexNju = 'https://mirror.nju.edu.cn/pytorch/whl'
 $torchIndexOfficial = 'https://download.pytorch.org/whl'
-Write-Info "下载源：$Mirror（PyPI = $($pypiIndexes -join ' -> ')；CUDA wheels = $torchIndexNju / $torchIndexOfficial）"
+$rocmWinIndex = 'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/'
+Write-Info "下载源：$Mirror（PyPI = $($pypiIndexes -join ' -> ')；GPU wheels = $torchIndexNju / $torchIndexOfficial / $rocmWinIndex）"
 
 # ---------------------------------------------------------------- 虚拟环境
 if (-not (Test-Path $venvPython)) {
@@ -304,10 +425,36 @@ function Resolve-GpuProfile {
     foreach ($n in $Names) {
         if ($n -match 'RTX\s*50') { return 'cu128' }
     }
-    # 第二优先级：任意适配器是 NVIDIA/GeForce/Quadro/TITAN/GTX -> cu124
+    # 第二优先级：任意适配器是 NVIDIA/GeForce/Quadro/TITAN/GTX/RTX -> cu124
     foreach ($n in $Names) {
         if ($n -match 'NVIDIA|GeForce|Quadro|TITAN|GTX|RTX') { return 'cu124' }
     }
+    # 第三优先级：Win11 (Build >= 22000) + AMD RDNA 3/4 显卡 -> rocm
+    $osBuild = 0
+    try { $osBuild = [int][System.Environment]::OSVersion.Version.Build } catch { $osBuild = 0 }
+    foreach ($n in $Names) {
+        if ($n -match 'RX\s*7\d{3}|RX\s*9\d{3}|Radeon\s+PRO\s+W7\d{3}|Radeon\s+8[89]0M|Radeon\s+80[56]0S|AI\s*Max') {
+            if ($osBuild -ge 22000) {
+                return 'rocm'
+            }
+            Write-Warn2 (Get-Msg 'rocm_win10' @($n))
+            return 'cpu'
+        }
+    }
+    # 第四优先级：Intel Arc / Core Ultra 显卡（排除老 HD/UHD 6xx/7xx）-> xpu
+    foreach ($n in $Names) {
+        if ($n -match 'Intel.*Arc' -or ($n -match 'Intel.*Graphics' -and $n -notmatch 'UHD|HD\s*Graphics')) {
+            return 'xpu'
+        }
+    }
+    # 老款 AMD RX 6000 及以下 / Vega 显卡专项引导（ROCm Windows 仅支持 RX 7000/9000）
+    foreach ($n in $Names) {
+        if ($n -match 'AMD|Radeon') {
+            Write-Warn2 (Get-Msg 'legacy_amd' @($n))
+            return 'cpu'
+        }
+    }
+    Write-Info (Get-Msg 'fallback_cpu_tip')
     return 'cpu'
 }
 
@@ -323,6 +470,14 @@ if ($resolvedProfile -eq 'auto') {
     }
 } else {
     Write-Info "使用指定档位：$resolvedProfile"
+    if ($resolvedProfile -eq 'rocm') {
+        $manualBuild = 0
+        try { $manualBuild = [int][System.Environment]::OSVersion.Version.Build } catch { $manualBuild = 0 }
+        if ($manualBuild -gt 0 -and $manualBuild -lt 22000) {
+            Write-Warn2 (Get-Msg 'rocm_win10' @('AMD GPU'))
+            $resolvedProfile = 'cpu'
+        }
+    }
 }
 
 # ---------------------------------------------------------------- uv 执行封装
@@ -414,14 +569,25 @@ function Get-TorchInfo {
 import json, sys, traceback
 
 out_path = sys.argv[1]
-payload = {"ok": False, "version": "", "cuda": "", "devices": 0, "error": ""}
+payload = {"ok": False, "version": "", "cuda": "", "hip": "", "xpu": False, "devices": 0, "error": ""}
 try:
     import torch
     payload["ok"] = True
     payload["version"] = torch.__version__
     payload["cuda"] = torch.version.cuda or ""
+    payload["hip"] = getattr(torch.version, "hip", None) or ""
     try:
-        payload["devices"] = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+        xpu_mod = getattr(torch, "xpu", None)
+        payload["xpu"] = bool(xpu_mod is not None and xpu_mod.is_available())
+    except BaseException:
+        payload["xpu"] = False
+    try:
+        if payload["xpu"]:
+            payload["devices"] = int(torch.xpu.device_count())
+        elif torch.cuda.is_available():
+            payload["devices"] = int(torch.cuda.device_count())
+        else:
+            payload["devices"] = 0
     except BaseException:
         payload["devices"] = 0
 except BaseException:
@@ -490,8 +656,26 @@ function Test-TorchProfile {
     if (-not $info) { return $false }
 
     if ($Profile -eq 'cpu') {
-        Write-Info "已安装 torch（CUDA='$($info.cuda)'），CPU 档位无需 CUDA。"
+        Write-Info "已安装 torch（CUDA='$($info.cuda)', HIP='$($info.hip)', XPU=$($info.xpu)），CPU 档位无需独显。"
         return $true
+    }
+
+    if ($Profile -eq 'rocm') {
+        if ("$($info.hip)" -ne '' -or "$($info.version)" -match 'rocm') {
+            Write-Info "已安装 AMD ROCm 版 torch ($($info.version), HIP=$($info.hip))，可用设备 $($info.devices)。"
+            return $true
+        }
+        Write-Warn2 "已安装的 torch 非 ROCm 构建（version='$($info.version)'），将切换 ROCm 源重装。"
+        return $false
+    }
+
+    if ($Profile -eq 'xpu') {
+        if ("$($info.version)" -match '\+xpu' -or $info.xpu) {
+            Write-Info "已安装 Intel XPU 版 torch ($($info.version))，可用设备 $($info.devices)。"
+            return $true
+        }
+        Write-Warn2 "已安装的 torch 非 Intel XPU 构建（version='$($info.version)'），将切换 XPU 源重装。"
+        return $false
     }
 
     $want = '12.8'
@@ -613,8 +797,8 @@ function Save-TorchWheelResume {
 
     Write-Host ''
     Write-Host '============================================================'
-    Write-Host '  正在下载显卡加速运行库（约 3.0 GB，支持断点续传）'
-    Write-Host '  下方将实时显示进度与网速；中途关闭窗口可从断点继续。'
+    Write-Host (Get-Msg 'dl_banner_title')
+    Write-Host (Get-Msg 'dl_banner_sub')
     Write-Host '============================================================'
     Write-Host ''
     Write-Info "执行：curl.exe -fL -C - --retry 3 --progress-bar -o `"$DestPath`" `"$Url`""
@@ -645,7 +829,19 @@ function Save-TorchWheelResume {
 # 安装 torch / torchaudio：CUDA 档用带 +cuXXX 后缀的精确版本号，
 # 从根本上排除 PyPI 的纯 CPU wheel；装完再校验一次，不符就换下一个源。
 function Install-TorchStack {
-    param([string]$Profile)
+    param([string]$Profile, [switch]$ForceReinstall)
+
+    if ($Profile -eq 'rocm') {
+        Write-Info "安装 AMD ROCm Windows PyTorch 运行库（$rocmWinIndex）"
+        $rocmSdkPkgs = @('rocm_sdk_core', 'rocm_sdk_devel', 'rocm_sdk_libraries_custom', 'torch==2.9.1+rocm7.2.1', 'torchaudio==2.9.1+rocm7.2.1')
+        $uvArgs = @('pip', 'install', '--python', $venvPython, '--find-links', $rocmWinIndex, '--extra-index-url', $pypiIndex, '--index-strategy', 'unsafe-best-match', '--reinstall-package', 'torch', '--reinstall-package', 'torchaudio') + $rocmSdkPkgs
+        Invoke-Uv @uvArgs
+        if ($script:uvExit -eq 0 -and (Test-TorchProfile 'rocm')) { return $true }
+        Write-Warn2 "ROCm 精确版本安装失败，尝试自动适配最新版本…"
+        $uvArgs2 = @('pip', 'install', '--python', $venvPython, '--find-links', $rocmWinIndex, '--extra-index-url', $pypiIndex, '--index-strategy', 'unsafe-best-match', '--reinstall-package', 'torch', '--reinstall-package', 'torchaudio', 'rocm_sdk_core', 'rocm_sdk_devel', 'rocm_sdk_libraries_custom', 'torch', 'torchaudio')
+        Invoke-Uv @uvArgs2
+        return ($script:uvExit -eq 0 -and (Test-TorchProfile 'rocm'))
+    }
 
     $torchSpec = 'torch'
     $taSpec = 'torchaudio'
@@ -658,6 +854,10 @@ function Install-TorchStack {
         $torchVersion = '2.6.0'
         $torchSpec = 'torch==2.6.0+cu124'
         $taSpec = 'torchaudio==2.6.0+cu124'
+    } elseif ($Profile -eq 'xpu') {
+        $torchVersion = '2.9.1'
+        $torchSpec = 'torch==2.9.1+xpu'
+        $taSpec = 'torchaudio==2.9.1+xpu'
     }
 
     $indexes = @()
@@ -725,14 +925,16 @@ function Install-TorchStack {
     for ($i = 0; $i -lt $indexList.Count; $i++) {
         $index = $indexList[$i]
         $reinstallArgs = @()
-        if ($i -gt 0) {
+        if ($ForceReinstall -or ($i -gt 0)) {
             # 关键修复：uv 只要看到 site-packages 里已有 torch / torchaudio 的
-            # （可能残缺的）元数据，就会判定「已满足」并秒退 0，换源重试根本
-            # 不会真正落地新 wheel。因此第 2 轮起必须显式强制重装这两个包。
+            # （可能残缺的）元数据，就会判定「已满足」并秒退 0，换源重试或降级 CPU 根本
+            # 不会真正落地新 wheel。因此显式强制重装这两个包。
             $reinstallArgs = @('--reinstall-package', 'torch',
                                '--reinstall-package', 'torchaudio')
-            Write-Info ("第 $($i + 1) 轮：上一轮校验未通过，" +
-                        "本轮以 --reinstall-package torch/torchaudio 强制重装。")
+            if ($i -gt 0) {
+                Write-Info ("第 $($i + 1) 轮：上一轮校验未通过，" +
+                            "本轮以 --reinstall-package torch/torchaudio 强制重装。")
+            }
         }
         Write-Info "安装 torch 栈（$Profile），源：$index"
 
@@ -809,11 +1011,19 @@ if ($IncrementalUpdate -and $torchOkNow) {
     $torchNeeded = $false
 }
 if ($torchNeeded) {
-    if (-not (Install-TorchStack $resolvedProfile)) {
-        Exit-Fail ("torch / torchaudio 安装失败或装成了纯 CPU 版（档位 $resolvedProfile）。" +
-                   "已尝试国内镜像与官方源，请检查网络后重试，或改用 -Mirror official。")
+    $torchInstalledOk = Install-TorchStack $resolvedProfile
+    if (-not $torchInstalledOk) {
+        if ($resolvedProfile -in @('rocm', 'xpu')) {
+            Write-Warn2 (Get-Msg 'gpu_fallback_cpu' @($resolvedProfile))
+            $resolvedProfile = 'cpu'
+            if (-not (Install-TorchStack 'cpu' -ForceReinstall)) {
+                Exit-Fail (Get-Msg 'torch_fail_cpu')
+            }
+        } else {
+            Exit-Fail (Get-Msg 'torch_fail' @($resolvedProfile))
+        }
     }
-    Write-Info "torch 栈安装完成，CUDA 版本校验通过。"
+    Write-Info (Get-Msg 'torch_ok' @($resolvedProfile))
 } else {
     Write-Info "torch / torchaudio 已满足档位要求，跳过（-Reconfigure 可强制重装）"
 }
@@ -872,18 +1082,18 @@ if (Test-Problems @('rotary-embedding-torch')) {
 }
 
 # ---------------------------------------------------------------- 复验
-Write-Info "复验依赖完整性…"
+Write-Info (Get-Msg 'recheck_start')
 $final = Get-EnvReport
 if (-not $final.ok) {
     foreach ($item in $final.problems) {
         Write-Fail "$($item.name): $($item.detail)"
     }
-    Exit-Fail "复验仍未通过，环境未就绪。"
+    Exit-Fail (Get-Msg 'recheck_fail')
 }
 foreach ($warn in $final.warnings) {
     Write-Warn2 "$($warn.name): $($warn.detail)"
 }
-Write-Info "环境就绪：$($final.installed_count) 项依赖全部满足版本约束。"
+Write-Info (Get-Msg 'env_ready' @($final.installed_count))
 
 # 仅在「依赖安装 + CUDA 校验 + 复验」全部通过的成功收尾处释放 uv 下载缓存；
 # 安装中途失败或用户中断时不会走到这里，.uv_cache 继续保留以支持断点续传。
@@ -922,7 +1132,7 @@ if (-not $InstallOnly) {
         $launcher = Join-Path $root 'MIDI AI Studio.exe'
     }
     if (Test-Path $launcher) {
-        Write-Info "启动 omip"
+        Write-Info (Get-Msg 'launching_app')
         Start-Process $launcher
     } else {
         Write-Warn2 "未找到启动器 $launcher，请手动运行。"

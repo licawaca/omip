@@ -2,14 +2,14 @@
 
 包结构：
 
-- ``midi_ai.core``      与 GUI 无关的处理内核（音频、分离、转写、后处理、播放、任务）
-- ``midi_ai.gui``       PySide6 界面层
+- ``midi_ai.core``      与界面完全解耦的处理内核（音频、分离、转写、后处理、播放、任务调度）
+- ``midi_ai.server``    FastAPI + WebSocket 本地 AI 后端服务
 - ``midi_ai.resources`` 随包资源（SoundFont、图标等）
 """
 
 from __future__ import annotations
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 APP_NAME = "omip"
 APP_EN_NAME = "omip"
 

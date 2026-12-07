@@ -6,6 +6,7 @@ import {
   Copy,
   Cpu,
   FolderCog,
+  Globe,
   Layers,
   ListMusic,
   Minus,
@@ -14,7 +15,8 @@ import {
 } from "lucide-react";
 import { isTauriRuntime } from "../api/client";
 import { BrandWordmark } from "./BrandWordmark";
-import { SegmentedControl, type SegmentedItem } from "./ui";
+import { SegmentedControl, Select, type SegmentedItem } from "./ui";
+import { LOCALE_OPTIONS, useI18n, type LocaleCode } from "../i18n";
 import type { SongSummary, SystemInfo } from "../types/api";
 
 export type AppTab = "workspace" | "models" | "tasks" | "settings";
@@ -36,8 +38,12 @@ function fmtShortDuration(sec: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export function formatHardwareModelOnly(systemInfo: SystemInfo | null): string {
-  if (!systemInfo) return "硬件检测中";
+export function formatHardwareModelOnly(
+  systemInfo: SystemInfo | null,
+  detectingLabel = "硬件检测中",
+  cpuFallbackLabel = "CPU 推理"
+): string {
+  if (!systemInfo) return detectingLabel;
   if (systemInfo.gpu?.available && systemInfo.gpu.name) {
     return systemInfo.gpu.name
       .replace(/^NVIDIA\s+GeForce\s+/i, "")
@@ -52,7 +58,7 @@ export function formatHardwareModelOnly(systemInfo: SystemInfo | null): string {
       .replace(/\s+/g, " ")
       .trim();
   }
-  return "CPU 推理";
+  return cpuFallbackLabel;
 }
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
@@ -76,6 +82,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [isMaximized, setIsMaximized] = useState(false);
   const lastHeaderDownRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const inTauri = isTauriRuntime();
+  const { locale, setLocale, t } = useI18n();
 
   useEffect(() => {
     if (!inTauri) return;
@@ -151,11 +158,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   const navItems: SegmentedItem<AppTab>[] = [
-    { id: "workspace", label: "工作台", icon: <ListMusic className="w-3.5 h-3.5" /> },
-    { id: "models", label: "模型中心", icon: <Layers className="w-3.5 h-3.5" /> },
+    { id: "workspace", label: t("nav.workspace"), icon: <ListMusic className="w-3.5 h-3.5" /> },
+    { id: "models", label: t("nav.models"), icon: <Layers className="w-3.5 h-3.5" /> },
     {
       id: "tasks",
-      label: "任务队列",
+      label: t("nav.tasks"),
       icon: <Activity className="w-3.5 h-3.5" />,
       badge:
         runningTaskCount > 0 ? (
@@ -166,18 +173,22 @@ export const TopBar: React.FC<TopBarProps> = ({
     },
     {
       id: "settings",
-      label: "设置与更新",
+      label: t("nav.settings"),
       icon: <FolderCog className="w-3.5 h-3.5" />,
       badge: updateAvailable ? (
         <span
           className="ml-0.5 inline-block h-1.5 w-1.5 rounded-full bg-primary"
-          title="发现新版本"
+          title={t("nav.updateBadge")}
         />
       ) : undefined,
     },
   ];
 
-  const hwModelName = formatHardwareModelOnly(systemInfo);
+  const hwModelName = formatHardwareModelOnly(
+    systemInfo,
+    t("nav.hwDetecting"),
+    t("nav.cpuFallback")
+  );
 
   return (
     <header
@@ -202,20 +213,20 @@ export const TopBar: React.FC<TopBarProps> = ({
           value={activeTab}
           items={navItems}
           onChange={onSelectTab}
-          ariaLabel="主导航"
+          ariaLabel={t("nav.mainAria")}
           size="xs"
         />
       </div>
 
       {/* 中部窗口拖动区 + 当前曲目状态胶囊 */}
       <div
-        className="flex-1 h-full min-w-[60px] flex items-center justify-center px-3 cursor-default"
-        title="按住拖动窗口 · 双击最大化或还原"
+        className="flex-1 h-full min-w-[60px] flex items-center justify-center px-2 cursor-default overflow-hidden"
+        title={t("nav.dragTitle")}
       >
         {selectedSong ? (
           <div className="pointer-events-none max-w-full inline-flex items-center gap-2 rounded-full border border-line bg-canvas/90 px-3 py-0.5 text-[11px] text-ink-secondary">
             <span className="h-1.5 w-1.5 rounded-full bg-status-success shrink-0" />
-            <span className="truncate max-w-[240px] font-medium text-ink-primary">
+            <span className="truncate max-w-[220px] font-medium text-ink-primary">
               {selectedSong.name}
             </span>
             <span className="font-mono tabular-nums text-ink-disabled shrink-0">
@@ -223,26 +234,50 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </div>
         ) : (
-          <span className="pointer-events-none hidden lg:inline text-[11px] text-ink-disabled tracking-wide">
-            音频分轨与高精钢琴转写工作台
+          <span className="pointer-events-none hidden xl:inline text-[11px] text-ink-disabled tracking-wide truncate">
+            {t("nav.subtitle")}
           </span>
         )}
       </div>
 
-      {/* 右侧纯硬件型号 + 服务状态 + Windows 窗控三键（无浅色切换） */}
+      {/* 右侧语言切换 + 硬件型号 + 服务状态 + Windows 窗控三键 */}
       <div className="flex items-center h-full shrink-0">
         <div className="flex items-center gap-1.5 pr-2">
           <div
-            className="hidden md:flex items-center gap-1.5 rounded-[6px] border border-line bg-canvas px-2.5 h-6 text-[11px] text-ink-primary tabular-nums"
-            title={systemInfo?.gpu?.summary ?? hwModelName}
+            className="flex items-center gap-1 text-[11px] text-ink-secondary shrink-0"
+            title={t("nav.langLabel")}
           >
-            <Cpu className="w-3 h-3 text-primary shrink-0" />
-            <span className="font-mono whitespace-nowrap">{hwModelName}</span>
+            <Globe className="w-3 h-3 text-primary shrink-0" />
+            <Select
+              size="xs"
+              ariaLabel={t("nav.langLabel")}
+              value={locale}
+              options={LOCALE_OPTIONS.map((opt) => ({
+                value: opt.code,
+                label: opt.nativeLabel,
+              }))}
+              onChange={(v) => void setLocale(v as LocaleCode)}
+              menuMinWidth={128}
+              className="min-w-[84px]"
+            />
           </div>
 
           <div
-            className="flex items-center gap-1.5 rounded-[6px] border border-line bg-canvas px-2 h-6 text-[11px] text-ink-secondary"
-            title={wsConnected ? "本地 AI 推理服务在线" : "正在重连本地 AI 服务"}
+            className="hidden md:flex items-center gap-1.5 rounded-[6px] border border-line bg-canvas px-2 h-6 text-[11px] text-ink-primary tabular-nums max-w-[210px]"
+            title={systemInfo?.gpu?.summary ?? hwModelName}
+          >
+            <Cpu className="w-3 h-3 text-primary shrink-0" />
+            {systemInfo?.gpu?.backend && (
+              <span className="px-1 rounded bg-surface border border-line text-[9px] font-mono uppercase text-primary shrink-0">
+                {systemInfo.gpu.backend}
+              </span>
+            )}
+            <span className="font-mono whitespace-nowrap truncate">{hwModelName}</span>
+          </div>
+
+          <div
+            className="flex items-center gap-1.5 rounded-[6px] border border-line bg-canvas px-2 h-6 text-[11px] text-ink-secondary shrink-0"
+            title={wsConnected ? t("nav.onlineTip") : t("nav.reconnectingTip")}
           >
             <span
               className={[
@@ -250,7 +285,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                 wsConnected ? "bg-status-success" : "bg-status-warning",
               ].join(" ")}
             />
-            <span className="hidden sm:inline">{wsConnected ? "在线" : "重连"}</span>
+            <span className="hidden sm:inline whitespace-nowrap">
+              {wsConnected ? t("nav.online") : t("nav.reconnecting")}
+            </span>
           </div>
         </div>
 
@@ -261,8 +298,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 type="button"
                 onClick={handleMinimize}
-                aria-label="最小化窗口"
-                title="最小化"
+                aria-label={t("nav.minimize")}
+                title={t("nav.minimize")}
                 className="h-full w-10 inline-flex items-center justify-center text-ink-secondary hover:text-ink-primary hover:bg-elevated transition-colors focus-visible:outline-none"
               >
                 <Minus className="w-3.5 h-3.5" />
@@ -270,8 +307,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 type="button"
                 onClick={handleToggleMaximize}
-                aria-label={isMaximized ? "还原窗口" : "最大化窗口"}
-                title={isMaximized ? "还原" : "最大化"}
+                aria-label={isMaximized ? t("nav.restore") : t("nav.maximize")}
+                title={isMaximized ? t("nav.restore") : t("nav.maximize")}
                 className="h-full w-10 inline-flex items-center justify-center text-ink-secondary hover:text-ink-primary hover:bg-elevated transition-colors focus-visible:outline-none"
               >
                 {isMaximized ? <Copy className="w-3 h-3" /> : <Square className="w-3 h-3" />}
@@ -279,8 +316,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 type="button"
                 onClick={handleClose}
-                aria-label="隐藏到系统托盘"
-                title="最小化到系统托盘（后台运行，右键托盘图标可彻底退出）"
+                aria-label={t("nav.close")}
+                title={t("nav.closeTrayTip")}
                 className="h-full w-10 inline-flex items-center justify-center text-ink-secondary hover:text-white hover:bg-status-error transition-colors focus-visible:outline-none"
               >
                 <X className="w-3.5 h-3.5" />

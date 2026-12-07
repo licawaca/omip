@@ -9,7 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..logging_setup import get_logger
-from .midi_project import MidiControlChange, MidiNote, MidiProject, MidiTrack
+from .midi_project import (
+    ChordEvent,
+    MidiControlChange,
+    MidiNote,
+    MidiProject,
+    MidiTrack,
+    TempoEvent,
+    TimeSignatureEvent,
+)
 
 log = get_logger("postprocess")
 
@@ -102,7 +110,15 @@ def process_track(
     # MidiNote（否则同一 raw project 先做 old 后做 new 后处理会互相污染，
     # 也会让「原始模型输出」结果在内存中被悄悄改写）。
     notes = [
-        MidiNote(start=n.start, end=n.end, pitch=n.pitch, velocity=n.velocity)
+        MidiNote(
+            start=n.start,
+            end=n.end,
+            pitch=n.pitch,
+            velocity=n.velocity,
+            votes=n.votes,
+            confidence=n.confidence,
+            hand=n.hand,
+        )
         for n in (_clamp_pitch(x, params) for x in track.notes)
         if n is not None
     ]
@@ -126,7 +142,17 @@ def process_track(
                 end = round(n.end / grid) * grid
                 if end <= start:
                     end = start + grid
-                quantized.append(MidiNote(start=start, end=end, pitch=n.pitch, velocity=n.velocity))
+                quantized.append(
+                    MidiNote(
+                        start=start,
+                        end=end,
+                        pitch=n.pitch,
+                        velocity=n.velocity,
+                        votes=n.votes,
+                        confidence=n.confidence,
+                        hand=n.hand,
+                    )
+                )
             notes = quantized
 
     # 3) 同音高合并
@@ -144,6 +170,10 @@ def process_track(
                 if nxt.start < cur.end + params.merge_gap - 1e-9:
                     cur.end = max(cur.end, nxt.end)
                     cur.velocity = max(cur.velocity, nxt.velocity)
+                    cur.votes = max(cur.votes, nxt.votes)
+                    cur.confidence = max(cur.confidence, nxt.confidence)
+                    if not cur.hand and nxt.hand:
+                        cur.hand = nxt.hand
                 else:
                     merged.append(cur)
                     cur = nxt
@@ -227,6 +257,17 @@ def process_project(
         tempo=project.tempo,
         ticks_per_beat=project.ticks_per_beat,
         name=project.name,
+        tempo_map=[TempoEvent(e.time, e.bpm) for e in getattr(project, "tempo_map", []) or []],
+        time_signatures=[
+            TimeSignatureEvent(e.time, e.numerator, e.denominator)
+            for e in getattr(project, "time_signatures", []) or []
+        ],
+        beats=list(getattr(project, "beats", []) or []),
+        downbeats=list(getattr(project, "downbeats", []) or []),
+        chords=[
+            ChordEvent(c.start, c.end, c.symbol, c.root, c.quality, c.bass)
+            for c in getattr(project, "chords", []) or []
+        ],
     )
     after = result.note_count
     if pruned_names:

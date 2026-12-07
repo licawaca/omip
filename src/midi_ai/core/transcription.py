@@ -26,13 +26,18 @@ from ..logging_setup import get_logger
 from .aria_amt import SAMPLE_RATE as ARIA_SAMPLE_RATE
 from .aria_amt import transcribe_waveform
 from .audio import decode_float
-from .gpu import empty_cache, is_oom_error, resolve_device
+from .gpu import empty_cache, is_gpu_device, is_oom_error, resolve_device
 from .midi_project import MidiProject
 from .model_manager import ModelManager, default_model_manager
 from .piano_engines import (
+    AdtofDrumTranscriber,
     ByteDanceHrTranscriber,
     EnsembleProTranscriber,
+    EnsembleUltraTranscriber,
+    MuScriptorGgufTranscriber,
+    MuScriptorLargeTranscriber,
     MuScriptorTranscriber,
+    RmvpeVocalTranscriber,
 )
 
 log = get_logger("transcription")
@@ -105,6 +110,8 @@ class TranscribeParams:
     discard_second_half: bool = False
     merge_incomplete: bool = True
     muscriptor_instruments: tuple[str, ...] = ("acoustic_piano",)
+    gguf_variant: str = "medium"
+    gguf_resume: bool = True
     # Basic Pitch (兼容旧参数字段)
     onset_threshold: float = 0.5
     frame_threshold: float = 0.3
@@ -168,7 +175,7 @@ class TranskunTranscriber(Transcriber):
         try:
             model = self._mm.load_transkun(device=device, progress=progress_cb)
         except ModelLoadError as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("Transkun 加载时显存不足，自动回退 CPU：%s", exc)
                 if progress_cb:
                     progress_cb(0.03, "显存不足，已自动切换 CPU 完成转写")
@@ -264,7 +271,7 @@ class TranskunTranscriber(Transcriber):
         except TaskCancelled:
             raise
         except Exception as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("Transkun CUDA 显存不足，自动切换 CPU 重试：%s", exc)
                 if progress_cb:
                     progress_cb(0.05, "显存不足，已自动切换 CPU 完成转写")
@@ -368,7 +375,7 @@ class AriaAmtTranscriber(Transcriber):
         try:
             model = self._mm.load_aria_amt(device=device, progress=progress_cb)
         except ModelLoadError as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("Aria-AMT 加载时显存不足，自动回退 CPU：%s", exc)
                 if progress_cb:
                     progress_cb(0.05, "显存不足，已自动切换 CPU 完成转写")
@@ -389,7 +396,7 @@ class AriaAmtTranscriber(Transcriber):
         except TaskCancelled:
             raise
         except Exception as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("Aria-AMT CUDA 显存不足，自动切换 CPU 重试：%s", exc)
                 if progress_cb:
                     progress_cb(0.08, "显存不足，已自动切换 CPU 完成转写")
@@ -436,11 +443,16 @@ class AriaAmtTranscriber(Transcriber):
 
 
 _TRANSCRIBERS: dict[str, type[Transcriber]] = {
+    EnsembleUltraTranscriber.key: EnsembleUltraTranscriber,
     EnsembleProTranscriber.key: EnsembleProTranscriber,
     TranskunTranscriber.key: TranskunTranscriber,
     AriaAmtTranscriber.key: AriaAmtTranscriber,
     ByteDanceHrTranscriber.key: ByteDanceHrTranscriber,
+    MuScriptorLargeTranscriber.key: MuScriptorLargeTranscriber,
     MuScriptorTranscriber.key: MuScriptorTranscriber,
+    MuScriptorGgufTranscriber.key: MuScriptorGgufTranscriber,
+    RmvpeVocalTranscriber.key: RmvpeVocalTranscriber,
+    AdtofDrumTranscriber.key: AdtofDrumTranscriber,
 }
 
 

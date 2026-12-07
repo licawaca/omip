@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { I18nProvider } from "./i18n";
 import "./styles/global.css";
 
 // 桌面端原生行为锁定：禁用网页右键菜单与浏览器刷新/打印/缩放等快捷键
@@ -46,6 +47,8 @@ if (typeof window !== "undefined") {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <I18nProvider>
+      <App />
+    </I18nProvider>
   </React.StrictMode>
 );

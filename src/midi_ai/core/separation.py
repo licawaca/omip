@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import math
 import os
 import pathlib
@@ -30,6 +32,8 @@ from ..logging_setup import get_logger
 from .audio import decode_float
 from .gpu import (
     empty_cache,
+    gpu_autocast,
+    is_gpu_device,
     is_oom_error,
     recommended_demucs_segment,
     resolve_device,
@@ -208,6 +212,8 @@ def allowed_transcribe_sources(stems: list[Stem] | None) -> list[str]:
         return allowed
     if "other" in keys:
         return ["other", "original"]
+    if "instrumental" in keys:
+        return ["instrumental", "original"]
     return [s.key for s in stems] + ["original"]
 
 
@@ -540,9 +546,25 @@ def stem_model_note(
             return diag.summary
         return "已提取独立「钢琴」轨，可直接开始转写钢琴 MIDI。"
     if keys:
+        if "instrumental" in keys and "other" not in keys:
+            return "2 轨分离已完成（超净人声 + 伴奏），可选「伴奏」轨进一步转写或继续「原曲直转」。"
         return "4 轨分离已完成，钢琴声包含在「其他」轨里；若为纯钢琴曲也可改选「原曲直转」。"
+    if model_key == "bs_roformer_hyperace_2stage":
+        return "日常默认两阶段超净 6 轨：先用 HyperACE v2（11.39/17.70 dB）抽干人声，再对伴奏拆 6 轨。"
+    if model_key == "bs_roformer_resurrection_2stage":
+        return "难啃流行混音两阶段 6 轨：先用 Resurrection 专精抽净厚和声/强压缩伴奏，再拆 6 轨防漏琴音。"
+    if model_key == "bs_roformer_sw_2stage":
+        return "经典两阶段超净 6 轨：先用 ViperX-1297 抽干人声，再对伴奏拆 6 轨，流行带唱歌曲的钢琴轨更干净。"
     if model_key in ("bs_roformer_6s", "demucs_6s"):
         return "纯钢琴独奏推荐直接「原曲直转」；含人声/小提琴等伴奏可先用 BS-RoFormer 6 轨提取钢琴轨。"
+    if model_key == "bs_roformer_hyperace":
+        return "BS-RoFormer HyperACE v2（11.39 / 17.70 dB）：开源最强 2 轨人声/伴奏分离主力。"
+    if model_key == "bs_roformer_resurrection":
+        return "BS-RoFormer Resurrection：难啃流行混音伴奏专精，人声移除干脆。"
+    if model_key == "bs_roformer_revive2":
+        return "BS-RoFormer Revive 2：超低串音（Bleedless 极高）去人声专精。"
+    if model_key == "bs_roformer_vocals":
+        return "BS-RoFormer ViperX 2 轨（SDR 12.98 dB）：经典人声与伴奏分离模型。"
     if model_key in ("bs_roformer_4s", "demucs_ft"):
         return "4 轨精分离模型适合拆出伴奏/人声/鼓/贝斯；纯钢琴曲建议直接「原曲直转」。"
     return PIANO_STEM_NOTE
@@ -714,6 +736,7 @@ class DemucsSeparator:
         segment: float | None = None,
         model_key: str = "demucs",
         before_write: Callable[[], None] | None = None,
+        low_vram_safe: bool = False,
     ) -> list[Stem]:
         """分离音频，返回各音轨 wav 路径。
 
@@ -733,7 +756,7 @@ class DemucsSeparator:
                 device=device, progress=progress_cb, model_key=model_key
             )
         except ModelLoadError as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("Demucs 加载时显存不足，回退 CPU：%s", exc)
                 if progress_cb:
                     progress_cb(0.04, "显存不足，已自动切换 CPU 完成分离")
@@ -807,9 +830,10 @@ class DemucsSeparator:
                         progress_cb(0.02 + 0.9 * frac, stage)
 
             mix = mix_cpu.to(run_device)
+            # 6G/8G 精调/6轨在 CUDA/ROCm 上开启 FP16 autocast 降显存（XPU/CPU 下保持 FP32 保 STFT 安全）
             amp_ctx = (
-                torch.amp.autocast("cuda", dtype=torch.float16)
-                if (run_device == "cuda" and use_fp16)
+                gpu_autocast(run_device, dtype=torch.float16)
+                if (run_device.startswith("cuda") and use_fp16)
                 else nullcontext()
             )
             try:
@@ -835,6 +859,8 @@ class DemucsSeparator:
             if segment is not None
             else recommended_demucs_segment(device)
         )
+        if low_vram_safe:
+            eff_segment = min(float(eff_segment or 6.0), 6.0)
         out = None
         try:
             try:
@@ -842,19 +868,19 @@ class DemucsSeparator:
             except TaskCancelled:
                 raise
             except Exception as exc:
-                if device != "cuda" or not is_oom_error(exc):
+                if not is_gpu_device(device) or not is_oom_error(exc):
                     raise SeparationError(f"demucs 推理失败：{exc}") from exc
 
-                # 第 2 级兜底：CUDA 下缩小切片到 3.5s 重试
+                # 第 2 级兜底：GPU 下缩小切片到 3.5s 重试
                 retried_smaller = False
                 if eff_segment is None or eff_segment > 3.5:
                     retried_smaller = True
-                    log.warning("Demucs CUDA 显存不足，缩小切片到 3.5s 重试：%s", exc)
+                    log.warning("Demucs GPU 显存不足，缩小切片到 3.5s 重试：%s", exc)
                     if progress_cb:
                         progress_cb(0.05, "显存紧张，缩小切片重试（3.5s）")
                     empty_cache()
                     try:
-                        out = _run_once(model, "cuda", 3.5)
+                        out = _run_once(model, device, 3.5)
                     except TaskCancelled:
                         raise
                     except Exception as exc2:
@@ -888,6 +914,9 @@ class DemucsSeparator:
         finally:
             model = None
             del mix_cpu
+            if low_vram_safe:
+                self._mm.unload(model_key)
+                gc.collect()
             empty_cache()
 
         if cancel_cb is not None and cancel_cb():
@@ -914,41 +943,156 @@ class DemucsSeparator:
         return stems
 
 
+TWO_STAGE_SEPARATION_MAP: dict[str, tuple[str, str]] = {
+    "bs_roformer_hyperace_2stage": ("bs_roformer_hyperace", "BS-RoFormer HyperACE v2"),
+    "bs_roformer_resurrection_2stage": ("bs_roformer_resurrection", "BS-RoFormer Resurrection"),
+    "bs_roformer_sw_2stage": ("bs_roformer_vocals", "BS-RoFormer ViperX 2 轨"),
+}
+
+_ROFORMER_SINGLE_KEYS: frozenset[str] = frozenset({
+    "bs_roformer_6s",
+    "bs_roformer_vocals",
+    "bs_roformer_4s",
+    "bs_roformer_hyperace",
+    "bs_roformer_resurrection",
+    "bs_roformer_revive2",
+    "demucs_6s",
+})
+
+
+def dereverb_audio(
+    audio_path: str | pathlib.Path,
+    out_dir: str | pathlib.Path,
+    *,
+    device: str | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+    model_manager: ModelManager | None = None,
+    low_vram_safe: bool = False,
+) -> pathlib.Path:
+    """使用 Mel-Band RoFormer 对输入音频执行独立去混响，输出 16-bit 44.1kHz 干声 WAV（自动缓存与卸载显存）。"""
+    from ..config import find_model_weight  # noqa: PLC0415
+
+    src = pathlib.Path(audio_path)
+    if not src.exists():
+        raise SeparationError(f"待去混响音频不存在：{src}")
+    if find_model_weight("dereverb_mel_band_roformer") is None:
+        raise ModelLoadError(
+            "独立「去混响」功能需要 Mel-Band RoFormer 去混响权重（dereverb_mel_band_roformer），请先前往「模型中心」下载。"
+        )
+
+    out_base = pathlib.Path(out_dir)
+    out_base.mkdir(parents=True, exist_ok=True)
+    try:
+        st = src.stat()
+        sig_src = f"{src.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8", errors="replace")
+    except OSError:
+        sig_src = str(src).encode("utf-8", errors="replace")
+    sig = hashlib.sha1(sig_src).hexdigest()[:10]
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", src.stem).strip("._") or "audio"
+    target_path = out_base / f"{safe_stem}_{sig}_dry.wav"
+    if target_path.is_file() and target_path.stat().st_size > 64:
+        if progress_cb:
+            progress_cb(1.0, "复用已去混响干声缓存")
+        return target_path
+
+    if progress_cb:
+        progress_cb(0.02, "解码音频准备去混响")
+    data, sr = decode_float(src, sample_rate=44100, channels=2)
+    if cancel_cb is not None and cancel_cb():
+        raise TaskCancelled("用户取消去混响预处理")
+    if data.shape[0] == 1:
+        data = np.concatenate([data, data], axis=0)
+    elif data.shape[0] > 2:
+        data = data[:2]
+    if int(data.shape[1]) <= 0:
+        raise SeparationError(f"待去混响音频为空：{src.name}")
+
+    sep = RoformerSeparator(model_manager)
+    raw_tracks, eff_sr = sep._run_model_on_array(
+        "dereverb_mel_band_roformer",
+        data,
+        device=device,
+        progress_cb=progress_cb,
+        cancel_cb=cancel_cb,
+        unload_after=True,
+        low_vram_safe=low_vram_safe,
+    )
+    t_map = dict(raw_tracks)
+    dry_arr = t_map.get("noreverb")
+    if dry_arr is None and raw_tracks:
+        dry_arr = raw_tracks[0][1]
+    if dry_arr is None:
+        raise SeparationError("去混响模型未返回有效干声音轨")
+
+    dry_arr = np.asarray(dry_arr, dtype=np.float32)
+    in_rms = float(np.sqrt(np.mean(data * data))) if data.size else 0.0
+    dry_rms = float(np.sqrt(np.mean(dry_arr * dry_arr))) if dry_arr.size else 0.0
+    if in_rms > 1e-4 and dry_rms < in_rms * 0.25:
+        log.warning(
+            "去混响模型过度削弱非人声/乐器电平（dry_rms=%.5f, in_rms=%.5f），自动保留原音频：%s",
+            dry_rms,
+            in_rms,
+            src.name,
+        )
+        if progress_cb:
+            progress_cb(1.0, "去混响检测到乐器过度衰减，已自动保留原音频")
+        return src
+
+    peak = float(np.max(np.abs(dry_arr))) if dry_arr.size else 0.0
+    if peak > 1.0:
+        dry_arr = dry_arr * (1.0 / peak)
+
+    try:
+        import soundfile as sf  # noqa: PLC0415
+    except Exception as exc:
+        raise SeparationError(f"soundfile 不可用：{exc}") from exc
+
+    tmp_path = out_base / f".{safe_stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.dry.tmp.wav"
+    try:
+        sf.write(str(tmp_path), dry_arr.T, int(eff_sr or sr), subtype="PCM_16")
+        os.replace(tmp_path, target_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if progress_cb:
+        progress_cb(1.0, "去混响预处理完成")
+    log.info("去混响干声已生成：%s", target_path)
+    return target_path
+
+
 class RoformerSeparator:
-    """BS-RoFormer 6 轨 / 4 轨分离器（CUDA OOM 自适应降重叠/缩切片并回退 CPU）。"""
+    """BS-RoFormer 6 轨 / 4 轨 / 2 轨及两阶段超净 6 轨分离器（CUDA OOM 自适应降重叠/缩切片并回退 CPU）。"""
 
     def __init__(self, model_manager: ModelManager | None = None):
         self._mm = model_manager or default_model_manager()
 
-    def separate(
+    def _run_model_on_array(
         self,
-        audio_path: str | pathlib.Path,
-        out_dir: str | pathlib.Path,
+        eff_key: str,
+        data: np.ndarray,
+        *,
         device: str | None = None,
         progress_cb: Callable[[float, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
-        model_key: str = "bs_roformer_6s",
         num_overlap: int | None = None,
         chunk_size: int | None = None,
-        before_write: Callable[[], None] | None = None,
-    ) -> list[Stem]:
+        unload_after: bool = False,
+        low_vram_safe: bool = False,
+    ) -> tuple[list[tuple[str, np.ndarray]], int]:
         from .roformer import separate_with_roformer  # noqa: PLC0415
 
-        src = pathlib.Path(audio_path)
-        if not src.exists():
-            raise SeparationError(f"音频不存在：{src}")
-        out_base = pathlib.Path(out_dir)
-        out_base.mkdir(parents=True, exist_ok=True)
-
-        eff_key = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
         eff_device, _note = resolve_device(device or "auto")
         try:
             bundle = self._mm.load_roformer(
                 model_key=eff_key, device=eff_device, progress=progress_cb
             )
         except ModelLoadError as exc:
-            if eff_device == "cuda" and is_oom_error(exc):
-                log.warning("BS-RoFormer 加载显存不足，回退 CPU：%s", exc)
+            if is_gpu_device(eff_device) and is_oom_error(exc):
+                log.warning("BS-RoFormer (%s) 加载显存不足，回退 CPU：%s", eff_key, exc)
                 if progress_cb:
                     progress_cb(0.04, "显存不足，已自动切换 CPU 完成分离")
                 self._mm.unload(eff_key)
@@ -964,22 +1108,13 @@ class RoformerSeparator:
             raise TaskCancelled("用户取消音源分离")
 
         sr = int(bundle.sample_rate)
-        if progress_cb:
-            progress_cb(0.02, "解码音频")
-        data, _sr2 = decode_float(src, sample_rate=sr, channels=2)
-        if cancel_cb is not None and cancel_cb():
-            raise TaskCancelled("用户取消音源分离")
-        if data.shape[0] == 1:
-            data = np.concatenate([data, data], axis=0)
-        elif data.shape[0] > 2:
-            data = data[:2]
-        total = int(data.shape[1])
-        if total <= 0:
-            raise SeparationError(f"解码后的音频为空：{src.name}")
-
         raw_tracks: list[tuple[str, np.ndarray]] | None = None
         base_chunk = int(chunk_size or bundle.chunk_size)
         base_overlap = int(num_overlap or bundle.num_overlap)
+        if low_vram_safe:
+            base_chunk = max(132300, min(base_chunk // 2, 264600))
+            base_overlap = min(base_overlap, 2)
+            unload_after = True
         try:
             try:
                 raw_tracks = separate_with_roformer(
@@ -993,15 +1128,14 @@ class RoformerSeparator:
             except TaskCancelled:
                 raise
             except Exception as exc:
-                if eff_device != "cuda" or not is_oom_error(exc):
+                if not is_gpu_device(eff_device) or not is_oom_error(exc):
                     raise SeparationError(f"BS-RoFormer 推理失败：{exc}") from exc
 
-                # 第 2 级兜底：减小 chunk_size 并降低 num_overlap 重试 CUDA
                 smaller_chunk = max(132300, min(base_chunk // 2, 264600))
                 smaller_overlap = min(base_overlap, 2)
                 log.warning(
-                    "BS-RoFormer CUDA OOM，缩小切片至 %d（overlap=%d）重试：%s",
-                    smaller_chunk, smaller_overlap, exc,
+                    "BS-RoFormer (%s) CUDA OOM，缩小切片至 %d（overlap=%d）重试：%s",
+                    eff_key, smaller_chunk, smaller_overlap, exc,
                 )
                 if progress_cb:
                     progress_cb(0.05, "显存紧张，缩小切片重试分离")
@@ -1020,8 +1154,7 @@ class RoformerSeparator:
                 except Exception as exc2:
                     if not is_oom_error(exc2):
                         raise SeparationError(f"BS-RoFormer 推理失败：{exc2}") from exc2
-                    # 第 3 级兜底：释放 GPU 模型回退 CPU
-                    log.warning("BS-RoFormer CUDA 仍 OOM，自动回退 CPU：%s", exc2)
+                    log.warning("BS-RoFormer (%s) CUDA 仍 OOM，自动回退 CPU：%s", eff_key, exc2)
                     if progress_cb:
                         progress_cb(0.05, "显存不足，已自动切换 CPU 完成分离")
                     bundle = None  # type: ignore[assignment]
@@ -1046,48 +1179,247 @@ class RoformerSeparator:
                             f"BS-RoFormer CPU 回退推理失败：{exc3}"
                         ) from exc3
         finally:
+            if unload_after:
+                self._mm.unload(eff_key)
+                gc.collect()
             empty_cache()
+
+        return raw_tracks or [], sr
+
+    def separate(
+        self,
+        audio_path: str | pathlib.Path,
+        out_dir: str | pathlib.Path,
+        device: str | None = None,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_cb: Callable[[], bool] | None = None,
+        model_key: str = "bs_roformer_6s",
+        num_overlap: int | None = None,
+        chunk_size: int | None = None,
+        before_write: Callable[[], None] | None = None,
+        low_vram_safe: bool = False,
+    ) -> list[Stem]:
+        src = pathlib.Path(audio_path)
+        if not src.exists():
+            raise SeparationError(f"音频不存在：{src}")
+        out_base = pathlib.Path(out_dir)
+        out_base.mkdir(parents=True, exist_ok=True)
+
+        if model_key in TWO_STAGE_SEPARATION_MAP:
+            s1_key, s1_label = TWO_STAGE_SEPARATION_MAP[model_key]
+            return self.separate_two_stage(
+                src,
+                out_base,
+                device=device,
+                progress_cb=progress_cb,
+                cancel_cb=cancel_cb,
+                num_overlap=num_overlap,
+                chunk_size=chunk_size,
+                before_write=before_write,
+                stage1_key=s1_key,
+                stage1_label=s1_label,
+                low_vram_safe=low_vram_safe,
+            )
+
+        eff_key = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
+        if progress_cb:
+            progress_cb(0.02, "解码音频")
+        data, sr = decode_float(src, sample_rate=44100, channels=2)
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
+        if data.shape[0] == 1:
+            data = np.concatenate([data, data], axis=0)
+        elif data.shape[0] > 2:
+            data = data[:2]
+        total = int(data.shape[1])
+        if total <= 0:
+            raise SeparationError(f"解码后的音频为空：{src.name}")
+
+        raw_tracks, eff_sr = self._run_model_on_array(
+            eff_key,
+            data,
+            device=device,
+            progress_cb=progress_cb,
+            cancel_cb=cancel_cb,
+            num_overlap=num_overlap,
+            chunk_size=chunk_size,
+            unload_after=bool(low_vram_safe),
+            low_vram_safe=low_vram_safe,
+        )
 
         if progress_cb:
             progress_cb(0.95, "写入音轨")
-        duration = total / sr
+        duration = total / max(1, eff_sr)
         stems = _write_stems(
-            out_base, raw_tracks, sr, duration, before_write=before_write
+            out_base, raw_tracks, eff_sr, duration, before_write=before_write
         )
         if progress_cb:
             progress_cb(1.0, "分离完成")
+        return stems
+
+    def separate_two_stage(
+        self,
+        src: pathlib.Path,
+        out_base: pathlib.Path,
+        *,
+        device: str | None = None,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_cb: Callable[[], bool] | None = None,
+        num_overlap: int | None = None,
+        chunk_size: int | None = None,
+        before_write: Callable[[], None] | None = None,
+        stage1_key: str = "bs_roformer_vocals",
+        stage1_label: str = "BS-RoFormer ViperX 2 轨",
+        low_vram_safe: bool = False,
+    ) -> list[Stem]:
+        """两阶段超净 6 轨：先用一阶段人声/伴奏模型抽干人声并释放显存，再由 BS-RoFormer-SW 拆 6 轨。"""
+        from ..config import find_model_weight  # noqa: PLC0415
+
+        if find_model_weight(stage1_key) is None:
+            raise ModelLoadError(
+                f"两阶段超净 6 轨需要 {stage1_label}（{stage1_key}），请先前往「模型中心」下载。"
+            )
+        if find_model_weight("bs_roformer_6s") is None:
+            raise ModelLoadError(
+                "两阶段超净 6 轨需要 BS-RoFormer 6 轨权重（bs_roformer_6s），请先前往「模型中心」下载。"
+            )
+
+        if progress_cb:
+            progress_cb(0.02, f"解码音频（两阶段超净 6 轨 · {stage1_label}）")
+        data, sr = decode_float(src, sample_rate=44100, channels=2)
+        if cancel_cb is not None and cancel_cb():
+            raise TaskCancelled("用户取消音源分离")
+        if data.shape[0] == 1:
+            data = np.concatenate([data, data], axis=0)
+        elif data.shape[0] > 2:
+            data = data[:2]
+        total = int(data.shape[1])
+        if total <= 0:
+            raise SeparationError(f"解码后的音频为空：{src.name}")
+
+        def _p1(frac: float, msg: str) -> None:
+            if progress_cb:
+                progress_cb(0.03 + 0.43 * max(0.0, min(1.0, float(frac))), f"[1/2 {stage1_label}] {msg}")
+
+        stage1_tracks, sr1 = self._run_model_on_array(
+            stage1_key,
+            data,
+            device=device,
+            progress_cb=_p1,
+            cancel_cb=cancel_cb,
+            num_overlap=num_overlap,
+            chunk_size=chunk_size,
+            unload_after=True,
+            low_vram_safe=low_vram_safe,
+        )
+        s1_map = dict(stage1_tracks)
+        clean_vocals = s1_map.get("vocals")
+        instrumental = s1_map.get("instrumental")
+        if clean_vocals is None or instrumental is None:
+            instrumental = data
+            clean_vocals = np.zeros_like(data)
+
+        def _p2(frac: float, msg: str) -> None:
+            if progress_cb:
+                progress_cb(0.47 + 0.46 * max(0.0, min(1.0, float(frac))), f"[2/2 伴奏拆 6 轨] {msg}")
+
+        stage2_tracks, sr2 = self._run_model_on_array(
+            "bs_roformer_6s",
+            instrumental,
+            device=device,
+            progress_cb=_p2,
+            cancel_cb=cancel_cb,
+            num_overlap=num_overlap,
+            chunk_size=chunk_size,
+            unload_after=True,
+            low_vram_safe=low_vram_safe,
+        )
+
+        # 将 6 轨中残留的极微弱 vocals 能量并入 other，换回 stage1 超净 vocals
+        s2_map = dict(stage2_tracks)
+        other_arr = s2_map.get("other")
+        resid_vocal = s2_map.get("vocals")
+        if other_arr is not None and resid_vocal is not None:
+            other_arr = (other_arr + resid_vocal).astype(np.float32, copy=False)
+            s2_map["other"] = other_arr
+        s2_map["vocals"] = clean_vocals
+
+        ordered_keys = ["bass", "drums", "other", "vocals", "guitar", "piano"]
+        merged_tracks: list[tuple[str, np.ndarray]] = [
+            (k, s2_map[k]) for k in ordered_keys if k in s2_map
+        ]
+        for k, arr_v in stage2_tracks:
+            if k not in ordered_keys:
+                merged_tracks.append((k, arr_v))
+        merged_tracks = _conserve_mixture_residual(data, merged_tracks)
+
+        if progress_cb:
+            progress_cb(0.95, "写入两阶段超净 6 轨音频")
+        eff_sr = sr2 or sr1 or sr
+        duration = total / max(1, eff_sr)
+        stems = _write_stems(
+            out_base, merged_tracks, eff_sr, duration, before_write=before_write
+        )
+        if progress_cb:
+            progress_cb(1.0, "两阶段超净 6 轨分离完成")
         return stems
 
 
 def separate_audio(
     audio_path: str | pathlib.Path,
     out_dir: str | pathlib.Path,
-    model_key: str = "bs_roformer_6s",
+    model_key: str = "bs_roformer_hyperace_2stage",
     device: str | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
     model_manager: ModelManager | None = None,
     before_write: Callable[[], None] | None = None,
+    dereverb: bool = False,
+    dereverb_dir: str | pathlib.Path | None = None,
+    low_vram_safe: bool = False,
 ) -> list[Stem]:
-    """统一音源分离入口（支持 BS-RoFormer 6/4 轨与 Demucs）。"""
-    if model_key in ("bs_roformer_6s", "bs_roformer_4s", "demucs_6s"):
+    """统一音源分离入口（支持去混响预处理、HyperACE/Resurrection/ViperX 两阶段 6 轨、BS-RoFormer 与 Demucs）。"""
+    effective_audio: str | pathlib.Path = audio_path
+    eff_progress = progress_cb
+    if dereverb:
+        pre_dir = pathlib.Path(dereverb_dir) if dereverb_dir else (pathlib.Path(out_dir) / "_dereverb")
+        dry_path = dereverb_audio(
+            audio_path,
+            pre_dir,
+            device=device,
+            progress_cb=(
+                (lambda f, s: progress_cb(0.28 * max(0.0, min(1.0, float(f))), f"[去混响] {s}"))
+                if progress_cb
+                else None
+            ),
+            cancel_cb=cancel_cb,
+            model_manager=model_manager,
+            low_vram_safe=low_vram_safe,
+        )
+        effective_audio = dry_path
+        if progress_cb:
+            eff_progress = lambda f, s: progress_cb(0.28 + 0.72 * max(0.0, min(1.0, float(f))), s)
+
+    if model_key in TWO_STAGE_SEPARATION_MAP or model_key in _ROFORMER_SINGLE_KEYS:
         eff = "bs_roformer_6s" if model_key == "demucs_6s" else model_key
         return RoformerSeparator(model_manager).separate(
-            audio_path,
+            effective_audio,
             out_dir,
             device=device,
-            progress_cb=progress_cb,
+            progress_cb=eff_progress,
             cancel_cb=cancel_cb,
             model_key=eff,
             before_write=before_write,
+            low_vram_safe=low_vram_safe,
         )
     effective = model_key if model_key in ("demucs", "demucs_ft") else "demucs_ft"
     return DemucsSeparator(model_manager).separate(
-        audio_path,
+        effective_audio,
         out_dir,
         device=device,
-        progress_cb=progress_cb,
+        progress_cb=eff_progress,
         cancel_cb=cancel_cb,
         model_key=effective,
         before_write=before_write,
+        low_vram_safe=low_vram_safe,
     )

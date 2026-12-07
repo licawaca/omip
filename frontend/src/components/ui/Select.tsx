@@ -6,10 +6,12 @@ import { Check, ChevronDown } from "lucide-react";
 export interface SelectOption {
   value: string;
   label: string;
+  shortLabel?: string;
   hint?: string;
   dotColor?: string;
   badge?: string;
   shortBadge?: string;
+  statusBadge?: string;
   badgeColor?: string;
   badgeBg?: string;
   badgeBorder?: string;
@@ -21,8 +23,9 @@ export interface SelectProps {
   options: SelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
+  emptyText?: string;
   ariaLabel?: string;
-  size?: "sm" | "md";
+  size?: "xs" | "sm" | "md";
   disabled?: boolean;
   className?: string;
   menuMinWidth?: number;
@@ -33,7 +36,8 @@ export const Select: React.FC<SelectProps> = ({
   value,
   options,
   onChange,
-  placeholder = "请选择...",
+  placeholder = "...",
+  emptyText = "—",
   ariaLabel,
   size = "sm",
   disabled = false,
@@ -61,8 +65,8 @@ export const Select: React.FC<SelectProps> = ({
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
     const minW = Math.max(rect.width, menuMinWidth ?? 0);
-    const estW = Math.min(320, Math.max(minW, menuRef.current?.offsetWidth ?? minW));
-    const menuH = Math.min(256, menuRef.current?.offsetHeight || Math.min(256, Math.max(72, options.length * 42 + 12)));
+    const estW = Math.min(380, Math.max(minW, menuRef.current?.offsetWidth ?? minW));
+    const menuH = Math.min(320, menuRef.current?.offsetHeight || Math.min(320, Math.max(72, options.length * 42 + 16)));
     const gap = 6;
     const pad = 8;
 
@@ -135,11 +139,15 @@ export const Select: React.FC<SelectProps> = ({
         aria-controls={open ? listboxId : undefined}
         onClick={handleToggle}
         className={[
-          "w-full inline-flex items-center justify-between gap-2 rounded-[7px] border border-line bg-canvas text-ink-primary",
+          "w-full inline-flex items-center justify-between gap-2 border border-line bg-canvas text-ink-primary",
           "transition-all duration-150 ease-spring hover:border-line-strong hover:bg-elevated/60",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
           "disabled:opacity-50 disabled:cursor-not-allowed",
-          size === "sm" ? "h-7 px-2.5 text-[12px]" : "h-9 px-3 text-[13px]",
+          size === "xs"
+            ? "h-5 px-1.5 text-[10px] rounded-[5px] gap-1"
+            : size === "sm"
+              ? "h-7 px-2.5 text-[12px] rounded-[7px]"
+              : "h-9 px-3 text-[13px] rounded-[7px]",
         ].join(" ")}
       >
         <span className="flex items-center gap-1.5 min-w-0">
@@ -150,7 +158,7 @@ export const Select: React.FC<SelectProps> = ({
             />
           ) : null}
           <span className="truncate font-medium">
-            {current?.label ?? placeholder}
+            {current?.shortLabel ?? current?.label ?? placeholder}
           </span>
           {(current?.shortBadge ?? current?.badge) ? (
             <span
@@ -164,10 +172,19 @@ export const Select: React.FC<SelectProps> = ({
               {current?.shortBadge ?? current?.badge}
             </span>
           ) : null}
+          {current?.statusBadge ? (
+            <span
+              title={current.statusBadge}
+              className="rounded px-1 py-px text-[9px] font-medium leading-none shrink-0 text-status-warning bg-status-warning/10 border border-status-warning/40"
+            >
+              {current.statusBadge === "缺前置权重" ? "缺权重" : current.statusBadge}
+            </span>
+          ) : null}
         </span>
         <ChevronDown
           className={[
-            "w-3.5 h-3.5 text-ink-secondary shrink-0 transition-transform duration-200 ease-spring",
+            size === "xs" ? "w-3 h-3" : "w-3.5 h-3.5",
+            "text-ink-secondary shrink-0 transition-transform duration-200 ease-spring",
             open ? "rotate-180 text-ink-primary" : "",
           ].join(" ")}
         />
@@ -187,10 +204,10 @@ export const Select: React.FC<SelectProps> = ({
               minWidth: `${coords.minWidth}px`,
               backgroundColor: "var(--color-surface-elevated)",
             }}
-            className="ojo-dropdown-enter fixed z-[9999] w-max max-w-[320px] max-h-64 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 shadow-dropdown"
+            className="ojo-dropdown-enter fixed z-[9999] w-max max-w-[380px] max-h-80 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 shadow-dropdown"
           >
             {options.length === 0 ? (
-              <div className="px-2.5 py-2 text-[12px] text-ink-disabled">暂无可选项</div>
+              <div className="px-2.5 py-2 text-[12px] text-ink-disabled">{emptyText}</div>
             ) : (
               options.map((opt) => {
                 const selected = opt.value === value;
@@ -236,6 +253,11 @@ export const Select: React.FC<SelectProps> = ({
                               }}
                             >
                               {opt.badge}
+                            </span>
+                          ) : null}
+                          {opt.statusBadge ? (
+                            <span className="rounded px-1.5 py-px text-[10px] font-medium leading-tight shrink-0 text-status-warning bg-status-warning/10 border border-status-warning/40">
+                              {opt.statusBadge}
                             </span>
                           ) : null}
                         </div>

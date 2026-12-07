@@ -176,11 +176,25 @@ def main() -> None:
             cfg_mod.model_root_dir = orig_cfg_fn
             routes_mod.model_root_dir = orig_routes_fn
 
-    # 验证缓存清理接口返回 stats，以及 SoundFont 校验接口
-    r_clean = client.post("/api/cache/clean", headers=hdr, json={"categories": []})
-    assert r_clean.status_code == 200
-    clean_body = r_clean.json()
-    assert "stats" in clean_body and "total_bytes" in clean_body["stats"]
+        # 验证缓存清理接口空分类不误删且返回 stats（完全隔离 output 目录）
+        isolated_out = td_path / "isolated_clean_out"
+        (isolated_out / "stems" / "dummy").mkdir(parents=True, exist_ok=True)
+        dummy_stem = isolated_out / "stems" / "dummy" / "piano.wav"
+        dummy_stem.write_bytes(b"RIFFdummy")
+        orig_out_cfg0 = cfg_mod.user_output_dir
+        orig_out_routes0 = routes_mod.user_output_dir
+        cfg_mod.user_output_dir = lambda: isolated_out
+        routes_mod.user_output_dir = lambda: isolated_out
+        try:
+            r_clean = client.post("/api/cache/clean", headers=hdr, json={"categories": []})
+            assert r_clean.status_code == 200
+            clean_body = r_clean.json()
+            assert clean_body["removed_count"] == 0, clean_body
+            assert dummy_stem.is_file(), "categories=[] 绝不能删除任何缓存"
+            assert "stats" in clean_body and "total_bytes" in clean_body["stats"]
+        finally:
+            cfg_mod.user_output_dir = orig_out_cfg0
+            routes_mod.user_output_dir = orig_out_routes0
 
     r_sf_bad = client.post("/api/soundfont/validate", headers=hdr, json={"path": "__nonexistent_soundfont__.sf3"})
     assert r_sf_bad.status_code == 200 and r_sf_bad.json()["ok"] is False

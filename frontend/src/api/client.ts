@@ -3,15 +3,28 @@ import { listen } from "@tauri-apps/api/event";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  BatchProcessReq,
   CacheStats,
+  ExportMusicXmlResponse,
+  FfmpegStatus,
+  ImportSongsResponse,
+  MidiProject,
   ModelInfo,
+  MuScriptorGgufStatus,
   MuScriptorStatus,
   MuScriptorTestResult,
+  MusicXmlPreviewResponse,
+  PitchRadarResponse,
+  PlayableArrangeParams,
+  PlayableArrangePreviewResponse,
   PostprocessParams,
+  PracticeBackingResponse,
   SongMidiResponse,
+  SongRecommendation,
   SongSourcesResponse,
   SongSummary,
   SoundfontValidateResult,
+  SpectrogramResponse,
   SystemInfo,
   TaskRecord,
   UpdateCheckResult,
@@ -280,8 +293,8 @@ class OmipClient {
     return this.request<{ songs: SongSummary[] }>("/api/songs");
   }
 
-  importSongs(paths: string[]): Promise<{ songs: SongSummary[] }> {
-    return this.request<{ songs: SongSummary[] }>("/api/songs/import", {
+  importSongs(paths: string[]): Promise<ImportSongsResponse> {
+    return this.request<ImportSongsResponse>("/api/songs/import", {
       method: "POST",
       body: JSON.stringify({ paths }),
     });
@@ -310,6 +323,10 @@ class OmipClient {
     return this.request(`/api/songs/${encodeURIComponent(songId)}/sources`);
   }
 
+  getSongRecommendation(songId: string): Promise<SongRecommendation> {
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/recommend`);
+  }
+
   updateBpm(songId: string, payload: { bpm?: number; detect?: boolean }): Promise<SongSummary> {
     return this.request(`/api/songs/${encodeURIComponent(songId)}/bpm`, {
       method: "POST",
@@ -317,10 +334,21 @@ class OmipClient {
     });
   }
 
-  async separateSong(songId: string, modelKey: string, device?: string): Promise<{ task: TaskRecord }> {
+  async separateSong(
+    songId: string,
+    modelKey: string,
+    device?: string,
+    dereverb?: boolean,
+    lowVramSafe?: boolean
+  ): Promise<{ task: TaskRecord }> {
     const res = await this.request<{ task: unknown }>(`/api/songs/${encodeURIComponent(songId)}/separate`, {
       method: "POST",
-      body: JSON.stringify({ model_key: modelKey, device }),
+      body: JSON.stringify({
+        model_key: modelKey,
+        device,
+        dereverb: Boolean(dereverb),
+        low_vram_safe: Boolean(lowVramSafe),
+      }),
     });
     return { task: normalizeTask(res.task) };
   }
@@ -333,6 +361,10 @@ class OmipClient {
       device?: string;
       segment_hop?: number;
       muscriptor_instruments?: string[];
+      gguf_variant?: string;
+      gguf_resume?: boolean;
+      dereverb?: boolean;
+      low_vram_safe?: boolean;
     }
   ): Promise<{ task: TaskRecord }> {
     const res = await this.request<{ task: unknown }>(`/api/songs/${encodeURIComponent(songId)}/transcribe`, {
@@ -342,48 +374,262 @@ class OmipClient {
     return { task: normalizeTask(res.task) };
   }
 
+  async batchProcessSongs(payload: BatchProcessReq): Promise<{ task: TaskRecord }> {
+    const res = await this.request<{ task: unknown }>("/api/songs/batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { task: normalizeTask(res.task) };
+  }
+
+  getFfmpegStatus(): Promise<FfmpegStatus> {
+    return this.request("/api/system/ffmpeg");
+  }
+
+  async installFfmpeg(): Promise<{ task: TaskRecord }> {
+    const res = await this.request<{ task: unknown }>("/api/system/ffmpeg/install", {
+      method: "POST",
+    });
+    return { task: normalizeTask(res.task) };
+  }
+
+  cancelFfmpegInstall(): Promise<{ ok: boolean }> {
+    return this.request("/api/system/ffmpeg/cancel", { method: "POST" });
+  }
+
+  getMuScriptorGgufStatus(): Promise<MuScriptorGgufStatus> {
+    return this.request("/api/muscriptor-gguf/status");
+  }
+
+  clearGgufCheckpoint(songId: string, variant = "medium"): Promise<{ ok: boolean; removed: boolean }> {
+    const q = new URLSearchParams({ variant });
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/gguf-checkpoint?${q.toString()}`, {
+      method: "DELETE",
+    });
+  }
+
   getMidi(songId: string): Promise<SongMidiResponse> {
     return this.request(`/api/songs/${encodeURIComponent(songId)}/midi`);
   }
 
-  async applyPostprocess(
+  getSpectrogram(songId: string, source = "auto"): Promise<SpectrogramResponse> {
+    const q = new URLSearchParams({ source });
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/spectrogram?${q.toString()}`);
+  }
+
+  getPitchRadar(songId: string, source = "auto"): Promise<PitchRadarResponse> {
+    const q = new URLSearchParams({ source });
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/radar?${q.toString()}`);
+  }
+
+  async saveMidiEdits(
     songId: string,
-    params: PostprocessParams
+    project: MidiProject,
+    render = true
   ): Promise<{
     song_id: string;
+    has_manual_edits: boolean;
     note_count: number;
-    project: SongMidiResponse["project"];
+    project: MidiProject;
     render_task?: TaskRecord | null;
   }> {
     const res = await this.request<{
       song_id: string;
+      has_manual_edits: boolean;
       note_count: number;
-      project: SongMidiResponse["project"];
+      project: MidiProject;
       render_task?: unknown;
-    }>(`/api/songs/${encodeURIComponent(songId)}/postprocess`, {
-      method: "POST",
-      body: JSON.stringify(params),
+    }>(`/api/songs/${encodeURIComponent(songId)}/midi`, {
+      method: "PUT",
+      body: JSON.stringify({
+        tempo: project.tempo,
+        ticks_per_beat: project.ticks_per_beat,
+        tracks: project.tracks,
+        render,
+      }),
     });
     return {
       song_id: res.song_id,
+      has_manual_edits: res.has_manual_edits,
       note_count: res.note_count,
       project: res.project,
       render_task: res.render_task ? normalizeTask(res.render_task) : null,
     };
   }
 
-  async renderSongMidi(songId: string, soundfont?: string): Promise<{ task: TaskRecord }> {
-    const res = await this.request<{ task: unknown }>(`/api/songs/${encodeURIComponent(songId)}/render`, {
+  async resetMidiEdits(songId: string): Promise<{
+    song_id: string;
+    has_manual_edits: boolean;
+    note_count: number;
+    project: MidiProject;
+    render_task?: TaskRecord | null;
+  }> {
+    const res = await this.request<{
+      song_id: string;
+      has_manual_edits: boolean;
+      note_count: number;
+      project: MidiProject;
+      render_task?: unknown;
+    }>(`/api/songs/${encodeURIComponent(songId)}/midi/reset`, {
       method: "POST",
-      body: JSON.stringify({ soundfont }),
     });
+    return {
+      song_id: res.song_id,
+      has_manual_edits: res.has_manual_edits,
+      note_count: res.note_count,
+      project: res.project,
+      render_task: res.render_task ? normalizeTask(res.render_task) : null,
+    };
+  }
+
+  async transcribeRegion(
+    songId: string,
+    payload: {
+      start_sec: number;
+      end_sec: number;
+      engine: string;
+      source?: string;
+      device?: string;
+      pad_sec?: number;
+      track_index?: number;
+      low_vram_safe?: boolean;
+    }
+  ): Promise<{ task: TaskRecord }> {
+    const res = await this.request<{ task: unknown }>(
+      `/api/songs/${encodeURIComponent(songId)}/transcribe/region`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
     return { task: normalizeTask(res.task) };
   }
 
-  exportMidi(songId: string, outPath: string, merged: boolean): Promise<{ ok: boolean; path: string; note_count: number }> {
+  async applyPostprocess(
+    songId: string,
+    params: PostprocessParams,
+    base: "raw" | "edited" = "raw"
+  ): Promise<{
+    song_id: string;
+    has_manual_edits?: boolean;
+    note_count: number;
+    project: SongMidiResponse["project"];
+    render_task?: TaskRecord | null;
+  }> {
+    const res = await this.request<{
+      song_id: string;
+      has_manual_edits?: boolean;
+      note_count: number;
+      project: SongMidiResponse["project"];
+      render_task?: unknown;
+    }>(`/api/songs/${encodeURIComponent(songId)}/postprocess`, {
+      method: "POST",
+      body: JSON.stringify({ ...params, base }),
+    });
+    return {
+      song_id: res.song_id,
+      has_manual_edits: res.has_manual_edits,
+      note_count: res.note_count,
+      project: res.project,
+      render_task: res.render_task ? normalizeTask(res.render_task) : null,
+    };
+  }
+
+  async renderSongMidi(
+    songId: string,
+    soundfont?: string,
+    handMode: "both" | "right" | "left" = "both",
+    force = false
+  ): Promise<{
+    cached?: boolean;
+    hand_mode?: string;
+    media_url?: string;
+    task: TaskRecord | null;
+    song?: SongSummary;
+  }> {
+    const res = await this.request<{
+      cached?: boolean;
+      hand_mode?: string;
+      media_url?: string;
+      task?: unknown;
+      song?: SongSummary;
+    }>(`/api/songs/${encodeURIComponent(songId)}/render`, {
+      method: "POST",
+      body: JSON.stringify({ soundfont, hand_mode: handMode, force }),
+    });
+    return {
+      cached: Boolean(res.cached),
+      hand_mode: res.hand_mode,
+      media_url: res.media_url,
+      task: res.task ? normalizeTask(res.task) : null,
+      song: res.song,
+    };
+  }
+
+  exportMidi(
+    songId: string,
+    outPath: string,
+    merged: boolean,
+    splitHandsTracks = false
+  ): Promise<{ ok: boolean; path: string; note_count: number }> {
     return this.request(`/api/songs/${encodeURIComponent(songId)}/export/midi`, {
       method: "POST",
-      body: JSON.stringify({ out_path: outPath, merged }),
+      body: JSON.stringify({ out_path: outPath, merged, split_hands_tracks: splitHandsTracks }),
+    });
+  }
+
+  async analyzeMusical(
+    songId: string,
+    payload: { use_beat_this?: boolean; device?: string; split_bias?: number; max_hand_span?: number } = {}
+  ): Promise<{ task: TaskRecord }> {
+    const res = await this.request<{ task: unknown }>(
+      `/api/songs/${encodeURIComponent(songId)}/analyze/musical`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    return { task: normalizeTask(res.task) };
+  }
+
+  generatePracticeBacking(songId: string, excludeStems: string[] = ["piano"]): Promise<PracticeBackingResponse> {
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/practice/backing`, {
+      method: "POST",
+      body: JSON.stringify({ exclude_stems: excludeStems }),
+    });
+  }
+
+  previewPlayableArrange(
+    songId: string,
+    params: PlayableArrangeParams
+  ): Promise<PlayableArrangePreviewResponse> {
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/arrange/preview`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  exportPlayableArrange(
+    songId: string,
+    params: PlayableArrangeParams & { out_path: string }
+  ): Promise<{ ok: boolean; path: string; note_count: number; stats: PlayableArrangePreviewResponse["stats"] }> {
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/arrange/export`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  getMusicXmlPreview(songId: string, arrangedPreset = ""): Promise<MusicXmlPreviewResponse> {
+    const qs = arrangedPreset.trim()
+      ? `?arranged_preset=${encodeURIComponent(arrangedPreset.trim())}`
+      : "";
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/musicxml${qs}`);
+  }
+
+  exportMusicXml(songId: string, outPath: string): Promise<ExportMusicXmlResponse> {
+    return this.request(`/api/songs/${encodeURIComponent(songId)}/export/musicxml`, {
+      method: "POST",
+      body: JSON.stringify({ out_path: outPath }),
     });
   }
 
@@ -446,10 +692,10 @@ class OmipClient {
     return this.request("/api/muscriptor/token", { method: "DELETE" });
   }
 
-  testMuScriptorToken(token?: string): Promise<MuScriptorTestResult> {
+  testMuScriptorToken(token?: string, modelKey?: string): Promise<MuScriptorTestResult> {
     return this.request("/api/muscriptor/test", {
       method: "POST",
-      body: JSON.stringify({ token: token ?? null }),
+      body: JSON.stringify({ token: token ?? null, model_key: modelKey ?? null }),
     });
   }
 
@@ -530,8 +776,8 @@ class OmipClient {
       multiple: true,
       filters: [
         {
-          name: "音频文件",
-          extensions: ["mp3", "wav", "flac", "m4a", "ogg", "aac", "wma", "opus"],
+          name: "音频与 MIDI 文件",
+          extensions: ["mp3", "wav", "flac", "m4a", "ogg", "aac", "wma", "opus", "mid", "midi"],
         },
       ],
     });

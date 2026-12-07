@@ -4,7 +4,7 @@ import {
   Activity,
   Trash2,
   XCircle,
-  Skull,
+  Square,
   Terminal,
   ChevronDown,
   ChevronUp,
@@ -15,6 +15,7 @@ import {
   Check,
 } from "lucide-react";
 import { Badge, Button, Card, WaveLoader } from "./ui";
+import { localizeCacheCategoryLabel, useI18n } from "../i18n";
 import type { CacheStats, SystemInfo, TaskRecord } from "../types/api";
 
 export interface TasksPageProps {
@@ -31,17 +32,6 @@ export interface TasksPageProps {
   ) => Promise<{ removed_human?: string; removed_count?: number }>;
 }
 
-const STATUS_BADGE: Record<
-  TaskRecord["status"],
-  { label: string; tone: "neutral" | "primary" | "success" | "error" | "warning" }
-> = {
-  queued: { label: "排队中", tone: "neutral" },
-  running: { label: "运行中", tone: "primary" },
-  succeeded: { label: "已完成", tone: "success" },
-  failed: { label: "失败", tone: "error" },
-  cancelled: { label: "已取消", tone: "warning" },
-};
-
 export const TasksPage: React.FC<TasksPageProps> = ({
   tasks,
   logs,
@@ -53,12 +43,24 @@ export const TasksPage: React.FC<TasksPageProps> = ({
   onRefreshCache,
   onCleanCache,
 }) => {
+  const { locale, t } = useI18n();
   const [logsOpen, setLogsOpen] = useState(true);
   const [killing, setKilling] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [confirmCleanAll, setConfirmCleanAll] = useState(false);
   const [cleanMsg, setCleanMsg] = useState<string | null>(null);
   const [copiedLogs, setCopiedLogs] = useState(false);
+
+  const statusBadges: Record<
+    TaskRecord["status"],
+    { label: string; tone: "neutral" | "primary" | "success" | "error" | "warning" }
+  > = {
+    queued: { label: t("common.queued"), tone: "neutral" },
+    running: { label: t("common.running"), tone: "primary" },
+    succeeded: { label: t("common.done"), tone: "success" },
+    failed: { label: t("common.failed"), tone: "error" },
+    cancelled: { label: t("tasks.statusCancelled"), tone: "warning" },
+  };
 
   const handleForceKill = async () => {
     setKilling(true);
@@ -76,7 +78,10 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       const res = await onCleanCache(cats);
       setConfirmCleanAll(false);
       setCleanMsg(
-        `已清理 ${res.removed_count ?? 0} 个缓存项，释放 ${res.removed_human ?? "0 B"}`
+        t("tasks.cacheCleanDone", {
+          count: res.removed_count ?? 0,
+          size: res.removed_human ?? "0 B",
+        })
       );
     } finally {
       setCleaning(false);
@@ -100,12 +105,12 @@ export const TasksPage: React.FC<TasksPageProps> = ({
         {/* 顶部控制条 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Activity className="w-5 h-5 text-primary" />
+            <Activity className="w-5 h-5 text-primary shrink-0" />
             <h2 className="text-[18px] font-semibold text-ink-primary">
-              后台队列、日志与缓存空间
+              {t("tasks.headerTitle")}
             </h2>
             <Badge tone="neutral" className="font-mono tabular-nums">
-              队列 {tasks.length} 项
+              {t("tasks.queueCount", { count: tasks.length })}
             </Badge>
           </div>
 
@@ -116,48 +121,48 @@ export const TasksPage: React.FC<TasksPageProps> = ({
               icon={<Trash2 className="w-3.5 h-3.5" />}
               onClick={() => void onClearFinished()}
             >
-              清理已结束任务
+              {t("tasks.clearFinished")}
             </Button>
             <Button
               size="sm"
               variant="danger"
-              icon={<Skull className="w-3.5 h-3.5" />}
+              icon={<Square className="w-3.5 h-3.5" />}
               feedback={killing ? "loading" : "idle"}
               onClick={() => void handleForceKill()}
-              title="立即强杀 Python AI 后端释放全部 CUDA 显存，并自动拉起新后端进程无感重连"
+              title={t("tasks.forceStopTip")}
             >
-              强制取消并释放显存
+              {t("tasks.forceStop")}
             </Button>
           </div>
         </div>
 
-        {/* 12 栅格双列 Bento 主区（彻底告别大片空洞） */}
+        {/* 12 栅格双列 Bento 主区 */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* 左列：任务队列 + 实时运行日志 */}
           <div className="lg:col-span-7 space-y-4">
             <div className="space-y-2.5">
               {tasks.length === 0 ? (
                 <Card className="p-6 text-center text-[13px] text-ink-secondary">
-                  当前暂无后台任务。发起分轨、转写、音频渲染或模型下载后，阶段进度会在此实时更新。
+                  {t("tasks.emptyLong")}
                 </Card>
               ) : (
-                tasks.map((t) => {
-                  const badge = STATUS_BADGE[t.status] ?? STATUS_BADGE.queued;
-                  const pct = Math.min(100, Math.max(0, Math.round((t.progress ?? 0) * 100)));
+                tasks.map((task) => {
+                  const badge = statusBadges[task.status] ?? statusBadges.queued;
+                  const pct = Math.min(100, Math.max(0, Math.round((task.progress ?? 0) * 100)));
                   return (
-                    <Card key={t.id} className="p-4 space-y-2.5">
+                    <Card key={task.id} className="p-4 space-y-2.5">
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2 min-w-0">
-                          {t.status === "running" && <WaveLoader size="sm" tone="primary" />}
+                          {task.status === "running" && <WaveLoader size="sm" tone="primary" />}
                           <span className="text-[14px] font-semibold text-ink-primary truncate">
-                            {t.title}
+                            {task.title}
                           </span>
-                          <Badge tone={badge.tone}>{badge.label}</Badge>
-                          {(t.status === "running" || t.status === "queued") &&
-                            t.stage &&
-                            t.stage.trim() !== badge.label && (
-                              <Badge tone="secondary" className="font-mono text-[10px]">
-                                {t.stage}
+                          <Badge tone={badge.tone} className="shrink-0">{badge.label}</Badge>
+                          {(task.status === "running" || task.status === "queued") &&
+                            task.stage &&
+                            task.stage.trim() !== badge.label && (
+                              <Badge tone="secondary" className="font-mono text-[10px] shrink-0">
+                                {task.stage}
                               </Badge>
                             )}
                         </div>
@@ -165,14 +170,14 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                           <span className="font-mono text-[13px] tabular-nums text-ink-primary">
                             {pct}%
                           </span>
-                          {(t.status === "queued" || t.status === "running") && (
+                          {(task.status === "queued" || task.status === "running") && (
                             <Button
                               size="sm"
                               variant="ghost"
                               icon={<XCircle className="w-3.5 h-3.5" />}
-                              onClick={() => void onCancelTask(t.id)}
+                              onClick={() => void onCancelTask(task.id)}
                             >
-                              取消
+                              {t("common.cancel")}
                             </Button>
                           )}
                         </div>
@@ -181,9 +186,9 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                       <div className="h-1.5 rounded-full bg-canvas overflow-hidden">
                         <div
                           className={`h-full transition-all duration-200 ease-spring ${
-                            t.status === "failed"
+                            task.status === "failed"
                               ? "bg-status-error"
-                              : t.status === "succeeded"
+                              : task.status === "succeeded"
                                 ? "bg-status-success"
                                 : "bg-primary"
                           }`}
@@ -192,20 +197,20 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                       </div>
 
                       <div className="text-[12px] text-ink-secondary truncate">
-                        {t.error ? (
-                          <span className="text-status-error">{t.error}</span>
-                        ) : t.message ? (
-                          t.message
-                        ) : t.status === "succeeded" ? (
-                          t.duration != null
-                            ? `已完成 · 用时 ${t.duration.toFixed(1)} 秒`
-                            : "任务已顺利完成"
-                        ) : t.status === "cancelled" ? (
-                          "任务已取消"
-                        ) : t.status === "queued" ? (
-                          "正在等待队列执行..."
+                        {task.error ? (
+                          <span className="text-status-error">{task.error}</span>
+                        ) : task.message ? (
+                          task.message
+                        ) : task.status === "succeeded" ? (
+                          task.duration != null
+                            ? t("tasks.finishedAt", { sec: task.duration.toFixed(1) })
+                            : t("tasks.finishedOk")
+                        ) : task.status === "cancelled" ? (
+                          t("tasks.cancelled")
+                        ) : task.status === "queued" ? (
+                          t("tasks.waiting")
                         ) : (
-                          t.stage || "正在执行..."
+                          task.stage || t("tasks.runningDefault")
                         )}
                       </div>
                     </Card>
@@ -220,29 +225,29 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setLogsOpen(!logsOpen)}
-                  className="inline-flex items-center gap-2 text-[13px] font-medium text-ink-primary hover:text-primary transition-colors"
+                  className="inline-flex items-center gap-2 text-[13px] font-medium text-ink-primary hover:text-primary transition-colors min-w-0"
                 >
-                  <Terminal className="w-4 h-4 text-secondary" />
-                  <span>后端实时运行日志（已自动隐藏密钥）</span>
+                  <Terminal className="w-4 h-4 text-secondary shrink-0" />
+                  <span className="truncate">{t("tasks.logsTitle")}</span>
                   {logsOpen ? (
-                    <ChevronUp className="w-3.5 h-3.5 text-ink-secondary" />
+                    <ChevronUp className="w-3.5 h-3.5 text-ink-secondary shrink-0" />
                   ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-ink-secondary" />
+                    <ChevronDown className="w-3.5 h-3.5 text-ink-secondary shrink-0" />
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleCopyLogs()}
                   disabled={logs.length === 0}
-                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink-primary disabled:opacity-40"
+                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink-primary disabled:opacity-40 shrink-0"
                 >
                   {copiedLogs ? (
                     <>
-                      <Check className="w-3 h-3 text-status-success" /> 已复制
+                      <Check className="w-3 h-3 text-status-success" /> {t("tasks.copied")}
                     </>
                   ) : (
                     <>
-                      <Copy className="w-3 h-3" /> 复制全部
+                      <Copy className="w-3 h-3" /> {t("tasks.copyAll")}
                     </>
                   )}
                 </button>
@@ -253,7 +258,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                   className="p-3 bg-canvas h-72 overflow-y-auto font-mono text-[12px] leading-relaxed text-ink-secondary space-y-0.5 select-text"
                 >
                   {logs.length === 0 ? (
-                    <div className="text-ink-disabled">暂无日志输出...</div>
+                    <div className="text-ink-disabled">{t("tasks.logsEmpty")}</div>
                   ) : (
                     logs.map((line, idx) => (
                       <div key={idx} className="break-all">
@@ -266,18 +271,20 @@ export const TasksPage: React.FC<TasksPageProps> = ({
             </Card>
           </div>
 
-          {/* 右列：缓存统计与清理（恢复原版功能）+ 硬件加速卡片 */}
+          {/* 右列：缓存统计与清理 + 硬件加速卡片 */}
           <div className="lg:col-span-5 space-y-4">
             <Card className="p-4 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <HardDrive className="w-4 h-4 text-primary" />
-                  <h3 className="text-[15px] font-semibold text-ink-primary">缓存统计与清理</h3>
+                <div className="flex items-center gap-2 min-w-0">
+                  <HardDrive className="w-4 h-4 text-primary shrink-0" />
+                  <h3 className="text-[15px] font-semibold text-ink-primary truncate">
+                    {t("tasks.cacheTitle")}
+                  </h3>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                   {cacheStats && (
                     <Badge tone="neutral" className="font-mono tabular-nums">
-                      总计 {cacheStats.total_human}
+                      {t("tasks.cacheTotal", { size: cacheStats.total_human })}
                     </Badge>
                   )}
                   <Button
@@ -286,13 +293,13 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                     icon={<RefreshCw className="w-3.5 h-3.5" />}
                     onClick={() => void onRefreshCache()}
                   >
-                    刷新统计
+                    {t("common.refresh")}
                   </Button>
                 </div>
               </div>
 
               <p className="text-[12px] text-ink-secondary leading-relaxed">
-                清理临时解码音频、MIDI 试听渲染缓存与旧运行日志；不会删除您已下载的 AI 模型权重或正在打开的任务文件。
+                {t("tasks.cacheHint")}
               </p>
 
               {cacheStats ? (
@@ -303,9 +310,9 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                       className="rounded-[8px] border border-line bg-canvas px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
                     >
                       <span className="font-medium text-ink-primary truncate">
-                        {cat.label}{" "}
+                        {localizeCacheCategoryLabel(cat.key, cat.label, locale)}{" "}
                         <span className="text-ink-disabled font-mono tabular-nums">
-                          ({cat.count} 项)
+                          {t("tasks.cacheItems", { count: cat.count })}
                         </span>
                       </span>
                       <div className="flex items-center gap-3 shrink-0">
@@ -318,7 +325,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                           onClick={() => void handleDoClean([cat.key])}
                           className="text-[11px] text-ink-secondary hover:text-status-error disabled:opacity-35 transition-colors"
                         >
-                          清理
+                          {t("tasks.cleanBtn")}
                         </button>
                       </div>
                     </div>
@@ -326,7 +333,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                 </div>
               ) : (
                 <div className="rounded-[8px] border border-line bg-canvas p-4 text-[12px] text-ink-secondary">
-                  正在统计缓存体积...
+                  {t("tasks.cacheLoading")}
                 </div>
               )}
 
@@ -345,12 +352,12 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                     disabled={!cacheStats || cacheStats.total_bytes === 0}
                     onClick={() => setConfirmCleanAll(true)}
                   >
-                    清理全部可释放缓存
+                    {t("tasks.cleanAllBtn")}
                   </Button>
                 ) : (
                   <div className="w-full rounded-[8px] border border-status-warning/45 bg-status-warning/10 p-2.5 flex items-center justify-between gap-2">
                     <span className="text-[12px] text-status-warning">
-                      确认删除全部临时缓存与旧日志？
+                      {t("tasks.cleanConfirmPrompt")}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Button
@@ -358,7 +365,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                         variant="ghost"
                         onClick={() => setConfirmCleanAll(false)}
                       >
-                        取消
+                        {t("common.cancel")}
                       </Button>
                       <Button
                         size="sm"
@@ -366,7 +373,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                         feedback={cleaning ? "loading" : "idle"}
                         onClick={() => void handleDoClean()}
                       >
-                        确认清理
+                        {t("tasks.cleanConfirmBtn")}
                       </Button>
                     </div>
                   </div>
@@ -378,28 +385,31 @@ export const TasksPage: React.FC<TasksPageProps> = ({
             <Card className="p-4 space-y-2.5">
               <div className="flex items-center gap-2">
                 <Cpu className="w-4 h-4 text-audio-orig" />
-                <h3 className="text-[14px] font-semibold text-ink-primary">硬件与显存监测</h3>
+                <h3 className="text-[14px] font-semibold text-ink-primary">{t("tasks.hwTitle")}</h3>
               </div>
               {systemInfo ? (
                 <div className="rounded-[8px] border border-line bg-canvas p-3 space-y-2 text-[12px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-ink-secondary">计算型号</span>
+                    <span className="text-ink-secondary">{t("tasks.hwModel")}</span>
                     <span className="font-mono text-ink-primary truncate">
                       {systemInfo.gpu.available
                         ? systemInfo.gpu.name
-                        : systemInfo.cpu_name || "纯 CPU 模式"}
+                        : systemInfo.cpu_name || t("tasks.hwCpuOnly")}
                     </span>
                   </div>
                   {systemInfo.gpu.available && (
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-ink-secondary">整机显存总容量</span>
+                      <span className="text-ink-secondary">{t("tasks.hwVramTotal")}</span>
                       <span className="font-mono tabular-nums text-ink-primary">
-                        {Math.round(systemInfo.gpu.total_mib)} MiB (已占 {Math.round(systemInfo.gpu.used_mib)} MiB)
+                        {t("tasks.hwVramValue", {
+                          total: Math.round(systemInfo.gpu.total_mib),
+                          used: Math.round(systemInfo.gpu.used_mib),
+                        })}
                       </span>
                     </div>
                   )}
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-ink-secondary">推荐挡位</span>
+                    <span className="text-ink-secondary">{t("tasks.hwTier")}</span>
                     <Badge tone="secondary" className="font-mono">
                       {typeof systemInfo.gpu.tier === "object" && systemInfo.gpu.tier !== null
                         ? String(systemInfo.gpu.tier.label || systemInfo.gpu.tier.tier || "auto")

@@ -28,19 +28,33 @@ import {
 } from "./ui";
 import { omipClient } from "../api/client";
 import { ModelTierLegend } from "./ModelTierLegend";
-import { getModelTier, getModelTierRank } from "../constants/modelColors";
+import { getModelReadinessInfo, getModelTier, getModelTierRank } from "../constants/modelColors";
+import {
+  LOCALE_OPTIONS,
+  localizeModelTitle,
+  useI18n,
+  type LocaleCode,
+} from "../i18n";
 import type {
   AdvancedTranscribeParams,
   AppSettings,
   CacheStats,
+  FfmpegStatus,
+  ModelInfo,
+  MuScriptorGgufStatus,
+  MuScriptorStatus,
   SoundfontValidateResult,
   SystemInfo,
+  TaskRecord,
   UpdateCheckResult,
 } from "../types/api";
 
 export interface SettingsPageProps {
   settings: AppSettings | null;
   systemInfo: SystemInfo | null;
+  models?: ModelInfo[];
+  muscriptorStatus?: MuScriptorStatus | null;
+  ggufStatus?: MuScriptorGgufStatus | null;
   cacheStats: CacheStats | null;
   updateCheck: UpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -55,6 +69,10 @@ export interface SettingsPageProps {
   onCheckUpdate: () => Promise<UpdateCheckResult>;
   onDownloadUpdate: () => Promise<void>;
   onRequestImmediateUpdate: () => void;
+  ffmpegStatus?: FfmpegStatus | null;
+  ffmpegTask?: TaskRecord | null;
+  onInstallFfmpeg?: () => Promise<void>;
+  onCancelFfmpeg?: () => Promise<void>;
 }
 
 const DEFAULT_ADV: AdvancedTranscribeParams = {
@@ -70,6 +88,9 @@ const DEFAULT_ADV: AdvancedTranscribeParams = {
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
   systemInfo,
+  models,
+  muscriptorStatus = null,
+  ggufStatus = null,
   cacheStats,
   updateCheck,
   checkingUpdate,
@@ -84,6 +105,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onCheckUpdate,
   onDownloadUpdate,
   onRequestImmediateUpdate,
+  ffmpegStatus = null,
+  ffmpegTask = null,
+  onInstallFfmpeg,
+  onCancelFfmpeg,
 }) => {
   const [modelDir, setModelDir] = useState(settings?.model_dir ?? "");
   const [outputDir, setOutputDir] = useState(settings?.output_dir ?? "");
@@ -99,6 +124,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [advSaved, setAdvSaved] = useState(false);
 
   const [cleaning, setCleaning] = useState(false);
+  const { locale, setLocale, t } = useI18n();
 
   useEffect(() => {
     if (settings) {
@@ -110,7 +136,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }, [settings]);
 
   const handleBrowseModelDir = async () => {
-    const dir = await omipClient.pickDirectory("选择模型权重存放目录", modelDir || undefined);
+    const dir = await omipClient.pickDirectory(t("settings.browseModelDir"), modelDir || undefined);
     if (dir) {
       setModelDir(dir);
       await onSaveSettings({ model_dir: dir });
@@ -118,7 +144,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const handleBrowseOutputDir = async () => {
-    const dir = await omipClient.pickDirectory("选择默认导出输出目录", outputDir || undefined);
+    const dir = await omipClient.pickDirectory(t("settings.browseOutputDir"), outputDir || undefined);
     if (dir) {
       setOutputDir(dir);
       await onSaveSettings({ output_dir: dir });
@@ -143,7 +169,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     } catch (err) {
       setSfStatus({
         ok: false,
-        message: err instanceof Error ? err.message : "SoundFont 校验失败",
+        message: err instanceof Error ? err.message : t("settings.sfFail"),
         resolved_path: targetPath,
       });
     } finally {
@@ -165,20 +191,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const hasUpdateAvailable = Boolean(updateCheck?.available);
   const isUpdateDownloaded = Boolean(hasUpdateAvailable && readyInstallerPath);
 
+  const languageOptions = LOCALE_OPTIONS.map((opt) => ({
+    value: opt.code,
+    label: opt.nativeLabel,
+    hint: opt.code,
+  }));
+
   const deviceOptions = [
-    { value: "auto", label: "自动探测（优先 CUDA GPU）", hint: "推荐 · 不可用时无缝回退 CPU" },
-    { value: "cuda", label: "CUDA GPU 加速", hint: "NVIDIA 独立显卡" },
-    { value: "cpu", label: "仅 CPU 运算", hint: "低功耗兼容模式" },
+    { value: "auto", label: t("settings.deviceAuto"), hint: t("settings.deviceAutoHint") },
+    { value: "cuda", label: t("settings.deviceCuda"), hint: t("settings.deviceCudaHint") },
+    { value: "xpu", label: t("settings.deviceXpu"), hint: t("settings.deviceXpuHint") },
+    { value: "cpu", label: t("settings.deviceCpu"), hint: t("settings.deviceCpuHint") },
   ];
 
   const sepOptions = [...(systemInfo?.separation_models ?? [])]
     .sort((a, b) => getModelTierRank(a.key) - getModelTierRank(b.key))
     .map((m) => {
-      const tier = getModelTier(m.key);
+      const tier = getModelTier(m.key, undefined, locale);
+      const readiness = getModelReadinessInfo("sep", m.key, models, muscriptorStatus, ggufStatus, locale);
+      const label = localizeModelTitle(m.key, m.label, locale);
       return {
         value: m.key,
-        label: m.label,
-        hint: `${tier.meaning} · 最低 ${m.min_tier}`,
+        label,
+        shortLabel: localizeModelTitle(m.key, m.short_label || m.label, locale),
+        statusBadge: readiness.ready ? undefined : (readiness.statusTag ?? t("common.missing")),
+        hint: readiness.ready
+          ? `${tier.meaning} · ${m.min_tier}`
+          : `${t("common.notReady")} (${readiness.statusTag ?? t("common.missing")}) · ${m.min_tier}`,
         dotColor: tier.color,
         badge: tier.badge,
         shortBadge: tier.shortLabel,
@@ -190,12 +229,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const transOptions = [...(systemInfo?.transcribers ?? [])]
     .sort((a, b) => getModelTierRank(a.key) - getModelTierRank(b.key))
-    .map((t) => {
-      const tier = getModelTier(t.key);
+    .map((tr) => {
+      const tier = getModelTier(tr.key, undefined, locale);
+      const readiness = getModelReadinessInfo("trans", tr.key, models, muscriptorStatus, ggufStatus, locale);
+      const ggufNote =
+        tr.key === "muscriptor_gguf"
+          ? " · Large(S) / Medium(A+) / Small(B)"
+          : "";
       return {
-        value: t.key,
-        label: t.name,
-        hint: tier.meaning,
+        value: tr.key,
+        label: localizeModelTitle(tr.key, tr.name, locale),
+        statusBadge: readiness.ready ? undefined : (readiness.statusTag ?? t("common.missing")),
+        hint: readiness.ready
+          ? `${tier.meaning}${ggufNote}`
+          : `${t("common.notReady")} (${readiness.statusTag ?? t("common.missing")})${ggufNote}`,
         dotColor: tier.color,
         badge: tier.badge,
         shortBadge: tier.shortLabel,
@@ -209,44 +256,80 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     <div className="flex-1 overflow-y-auto p-6">
       <div className="max-w-5xl mx-auto space-y-5">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-          {/* 卡片 1：计算设备与默认引擎 */}
+          {/* 卡片 1：计算设备、语言与默认引擎 */}
           <Card className="p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Sliders className="w-4 h-4 text-primary" />
-                <h2 className="text-[15px] font-semibold text-ink-primary">
-                  计算设备与默认模型
+              <div className="flex items-center gap-2 min-w-0">
+                <Sliders className="w-4 h-4 text-primary shrink-0" />
+                <h2 className="text-[15px] font-semibold text-ink-primary truncate">
+                  {t("settings.deviceCard")}
                 </h2>
               </div>
             </div>
 
             <div className="space-y-3">
               <div className="space-y-1.5">
-                <span className="text-[12px] font-medium text-ink-primary block">计算设备</span>
+                <span className="text-[12px] font-medium text-ink-primary block">
+                  {t("settings.languageLabel")}
+                </span>
+                <Select
+                  size="md"
+                  value={locale}
+                  options={languageOptions}
+                  onChange={(v) => void setLocale(v as LocaleCode)}
+                  ariaLabel={t("settings.languageLabel")}
+                  className="w-full"
+                />
+                <p className="text-[11px] text-ink-disabled">{t("settings.languageHint")}</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[12px] font-medium text-ink-primary block">
+                  {t("settings.deviceLabel")}
+                </span>
                 <Select
                   size="md"
                   value={String(settings?.device ?? "auto")}
                   options={deviceOptions}
                   onChange={(v) => void onSaveSettings({ device: v })}
-                  ariaLabel="选择计算设备"
+                  ariaLabel={t("settings.deviceLabel")}
                   className="w-full"
                 />
-                {systemInfo?.gpu?.summary && (
-                  <p className="text-[11px] text-ink-secondary">{systemInfo.gpu.summary}</p>
+                {systemInfo?.gpu && (
+                  <p className="text-[11px] text-ink-secondary">
+                    {systemInfo.gpu.available
+                      ? t("settings.gpuSummary", {
+                          backend: (systemInfo.gpu.backend || "cuda").toUpperCase(),
+                          name: systemInfo.gpu.name || "GPU",
+                          total: (systemInfo.gpu.total_mib / 1024).toFixed(1),
+                          free: (
+                            Math.max(0, systemInfo.gpu.total_mib - systemInfo.gpu.used_mib) / 1024
+                          ).toFixed(1),
+                        })
+                      : t("settings.gpuCpuSummary")}
+                  </p>
                 )}
+                {(!systemInfo?.gpu?.available || systemInfo?.gpu?.backend === "cpu") &&
+                  (systemInfo?.gpu?.legacy_amd_gpu ? (
+                    <div className="rounded-[7px] border border-primary/40 bg-primary/10 px-2.5 py-2 text-[11px] text-ink-primary leading-relaxed">
+                      {t("settings.legacyAmdHint", { gpu: systemInfo.gpu.legacy_amd_gpu })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-primary/90">{t("settings.oldGpuGgufHint")}</p>
+                  ))}
               </div>
 
               {sepOptions.length > 0 && (
                 <div className="space-y-1.5">
                   <span className="text-[12px] font-medium text-ink-primary block">
-                    默认分轨模型
+                    {t("settings.defSepLabel")}
                   </span>
                   <Select
                     size="md"
-                    value={settings?.separation_model ?? "bs_roformer_6s"}
+                    value={settings?.separation_model ?? "bs_roformer_hyperace_2stage"}
                     options={sepOptions}
                     onChange={(v) => void onSaveSettings({ separation_model: v })}
-                    ariaLabel="选择默认分轨模型"
+                    ariaLabel={t("settings.defSepLabel")}
                     className="w-full"
                     footer={<ModelTierLegend variant="compact" />}
                   />
@@ -256,14 +339,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {transOptions.length > 0 && (
                 <div className="space-y-1.5">
                   <span className="text-[12px] font-medium text-ink-primary block">
-                    默认转写引擎
+                    {t("settings.defTransLabel")}
                   </span>
                   <Select
                     size="md"
                     value={settings?.transcription_engine ?? "ensemble_pro"}
                     options={transOptions}
                     onChange={(v) => void onSaveSettings({ transcription_engine: v })}
-                    ariaLabel="选择默认转写引擎"
+                    ariaLabel={t("settings.defTransLabel")}
                     className="w-full"
                     footer={<ModelTierLegend variant="compact" />}
                   />
@@ -272,39 +355,39 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           </Card>
 
-          {/* 卡片 2：软件安全更新（移除 URL 编辑框，仅保留按钮 + 开机自动检查开关） */}
+          {/* 卡片 2：软件安全更新 */}
           <Card className="p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-secondary" />
-                <h2 className="text-[15px] font-semibold text-ink-primary">软件版本与自动更新</h2>
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-secondary shrink-0" />
+                <h2 className="text-[15px] font-semibold text-ink-primary truncate">
+                  {t("settings.updateCard")}
+                </h2>
               </div>
-              <Badge tone="primary" className="font-mono">
-                当前版本 v{systemInfo?.version ?? "1.0.1"}
+              <Badge tone="primary" className="font-mono shrink-0">
+                {t("settings.currentVer", { ver: systemInfo?.version ?? "1.0.1" })}
               </Badge>
             </div>
 
             <div className="rounded-[9px] border border-line bg-canvas p-3">
               <Switch
-                label="每次启动自动检查更新"
-                description="启动工作台后后台静默检查新版本，发现新版时在顶部提示（默认开启）"
+                label={t("settings.autoCheck")}
+                description={t("settings.autoCheckDesc")}
                 checked={settings?.auto_check_update !== false}
                 onChange={(v) => void onSaveSettings({ auto_check_update: v })}
               />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="text-[12px] text-ink-secondary">
-                支持 Ed25519 数字签名与 SHA256 校验，无损升级不覆盖模型与环境。
-              </span>
+              <span className="text-[12px] text-ink-secondary">{t("settings.updateDesc")}</span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {hasUpdateAvailable && !downloadingUpdate && !installingUpdate && (
                   <button
                     type="button"
                     disabled={checkingUpdate}
                     onClick={() => void onCheckUpdate()}
-                    title="重新检查版本"
-                    aria-label="重新检查版本"
+                    title={t("settings.recheck")}
+                    aria-label={t("settings.recheck")}
                     className="h-8 w-8 rounded-[7px] border border-line bg-canvas text-ink-secondary hover:text-ink-primary hover:border-line-strong inline-flex items-center justify-center transition-colors disabled:opacity-45"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
@@ -321,7 +404,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     onClick={onRequestImmediateUpdate}
                     className="shrink-0"
                   >
-                    {installingUpdate ? "正在静默更新..." : "立即更新"}
+                    {installingUpdate ? t("settings.updating") : t("settings.installUpdate")}
                   </Button>
                 ) : hasUpdateAvailable ? (
                   <Button
@@ -338,8 +421,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     className="shrink-0"
                   >
                     {downloadingUpdate
-                      ? `下载更新 ${Math.round(updateDownloadProgress * 100)}%`
-                      : "下载更新"}
+                      ? t("settings.downloadingPct", { pct: Math.round(updateDownloadProgress * 100) })
+                      : t("settings.downloadUpdate")}
                   </Button>
                 ) : (
                   <Button
@@ -350,7 +433,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     onClick={() => void onCheckUpdate()}
                     className="shrink-0"
                   >
-                    检查更新
+                    {t("settings.checkUpdate")}
                   </Button>
                 )}
               </div>
@@ -360,7 +443,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="rounded-[8px] border border-primary/35 bg-canvas p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-ink-secondary truncate">
-                    {updateDownloadStage || "正在下载更新包并校验完整性..."}
+                    {updateDownloadStage || t("settings.downloadingStage")}
                   </span>
                   <span className="font-mono tabular-nums text-primary font-semibold shrink-0">
                     {Math.round(updateDownloadProgress * 100)}%
@@ -377,7 +460,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
             {systemInfo?.is_dev_git && (
               <div className="rounded-[7px] border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-[12px] text-status-warning leading-relaxed">
-                当前处于 Git 源码开发目录，请使用 <code className="font-mono">git pull</code> 同步代码。
+                {t("settings.devGitNotice")}
               </div>
             )}
 
@@ -386,12 +469,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-[14px] font-semibold text-ink-primary">
-                      发现新版本 v{updateCheck.latest_version}
+                      {t("settings.foundVer", { ver: updateCheck.latest_version })}
                     </span>
                     <Badge tone={updateCheck.signature_valid ? "success" : "error"}>
-                      {updateCheck.signature_valid ? "Ed25519 验签通过" : "签名异常"}
+                      {updateCheck.signature_valid ? t("settings.sigValid") : t("settings.sigInvalid")}
                     </Badge>
-                    {isUpdateDownloaded && <Badge tone="primary">安装包已就绪</Badge>}
+                    {isUpdateDownloaded && <Badge tone="primary">{t("settings.pkgReady")}</Badge>}
                   </div>
                 </div>
                 {updateCheck.notes && (
@@ -406,50 +489,134 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </Card>
         </div>
 
-        {/* 独立卡片：界面与动效偏好 */}
-        <Card className="p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-primary" />
-            <h2 className="text-[15px] font-semibold text-ink-primary">界面与动效偏好</h2>
-          </div>
-          <div className="rounded-[9px] border border-line bg-canvas p-3">
-            <Switch
-              label="关闭动画效果"
-              description="默认关闭（保留丝滑过渡与交互动效）；开启后立即禁用全站动画，适合低配电脑或偏好纯静态界面"
-              checked={Boolean(settings?.disable_animations)}
-              onChange={(v) => void onSaveSettings({ disable_animations: v })}
-            />
-          </div>
-        </Card>
+        {/* 独立卡片：FFmpeg (LGPL) 与界面动效 */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+          <Card className="p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-primary shrink-0" />
+                <h2 className="text-[15px] font-semibold text-ink-primary">{t("settings.uiCard")}</h2>
+              </div>
+            </div>
+            <div className="rounded-[9px] border border-line bg-canvas p-3 space-y-3">
+              <Switch
+                label={t("settings.disableAnim")}
+                description={t("settings.disableAnimDesc")}
+                checked={Boolean(settings?.disable_animations)}
+                onChange={(v) => void onSaveSettings({ disable_animations: v })}
+              />
+              <div className="border-t border-line/60 pt-3">
+                <Switch
+                  label={t("settings.highlightRepaired")}
+                  description={t("settings.highlightRepairedDesc")}
+                  checked={Boolean(settings?.highlight_repaired_notes)}
+                  onChange={(v) => void onSaveSettings({ highlight_repaired_notes: v })}
+                />
+              </div>
+            </div>
+          </Card>
+
+          <Card className="p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Download className="w-4 h-4 text-secondary shrink-0" />
+                <h2 className="text-[15px] font-semibold text-ink-primary truncate">
+                  {t("settings.ffmpegCard")}
+                </h2>
+              </div>
+              <Badge
+                tone={ffmpegStatus?.available ? "success" : "warning"}
+                dot={Boolean(ffmpegStatus?.available)}
+                className="shrink-0"
+              >
+                {ffmpegStatus?.available
+                  ? ffmpegStatus.source === "user"
+                    ? t("settings.ffmpegInstalled")
+                    : ffmpegStatus.source === "bundled"
+                      ? t("settings.ffmpegBundled")
+                      : t("settings.ffmpegSystem")
+                  : t("common.notReady")}
+              </Badge>
+            </div>
+            <div className="text-[12px] text-ink-secondary leading-relaxed">
+              {t("settings.ffmpegDesc")}
+            </div>
+            {ffmpegStatus?.available && (
+              <div className="rounded-[7px] border border-line bg-canvas px-3 py-2 font-mono text-[11px] text-ink-secondary truncate" title={ffmpegStatus.ffmpeg_path}>
+                {ffmpegStatus.version ? `${ffmpegStatus.version} · ` : ""}
+                {ffmpegStatus.ffmpeg_path}
+              </div>
+            )}
+            {ffmpegTask && (ffmpegTask.status === "running" || ffmpegTask.status === "queued") ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-primary font-medium truncate">
+                    {ffmpegTask.stage || t("settings.ffmpegDownloading")}
+                  </span>
+                  <span className="font-mono tabular-nums text-primary">
+                    {Math.round(Math.max(0, ffmpegTask.progress) * 100)}%
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-canvas border border-line overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-200"
+                    style={{ width: `${Math.max(4, Math.round(Math.max(0, ffmpegTask.progress) * 100))}%` }}
+                  />
+                </div>
+                {onCancelFfmpeg && (
+                  <div className="flex justify-end">
+                    <Button size="sm" variant="ghost" onClick={() => void onCancelFfmpeg()}>
+                      {t("settings.ffmpegCancel")}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              onInstallFfmpeg && (
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    variant={ffmpegStatus?.available ? "outline" : "primary"}
+                    icon={<Download className="w-3.5 h-3.5" />}
+                    onClick={() => void onInstallFfmpeg()}
+                  >
+                    {ffmpegStatus?.available
+                      ? t("settings.ffmpegReinstall")
+                      : t("settings.ffmpegInstall")}
+                  </Button>
+                </div>
+              )
+            )}
+          </Card>
+        </div>
 
         {/* 卡片 3：存储路径、SoundFont 音色校验与缓存 */}
         <Card className="p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <HardDrive className="w-4 h-4 text-primary" />
-              <h2 className="text-[15px] font-semibold text-ink-primary">
-                目录路径、SoundFont 音色库与缓存
+            <div className="flex items-center gap-2 min-w-0">
+              <HardDrive className="w-4 h-4 text-primary shrink-0" />
+              <h2 className="text-[15px] font-semibold text-ink-primary truncate">
+                {t("settings.storageCard")}
               </h2>
             </div>
             {cacheStats && (
-              <Badge tone="neutral" className="font-mono tabular-nums">
-                缓存总计 {cacheStats.total_human}
+              <Badge tone="neutral" className="font-mono tabular-nums shrink-0">
+                {t("settings.totalCacheBadge", { size: cacheStats.total_human })}
               </Badge>
             )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* 模型目录 */}
             <div className="space-y-1.5">
               <span className="text-[12px] font-medium text-ink-primary block">
-                模型权重根目录
+                {t("settings.modelDir")}
               </span>
               <div className="flex items-center gap-2">
                 <div
                   title={modelDir}
                   className="flex-1 h-8 rounded-[7px] border border-line bg-canvas px-2.5 flex items-center font-mono text-[12px] text-ink-secondary truncate"
                 >
-                  {modelDir || "默认缓存目录"}
+                  {modelDir || t("settings.defaultCacheDir")}
                 </div>
                 <Button
                   variant="outline"
@@ -457,22 +624,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   icon={<FolderOpen className="w-3.5 h-3.5" />}
                   onClick={() => void handleBrowseModelDir()}
                 >
-                  选择目录
+                  {t("settings.chooseDir")}
                 </Button>
               </div>
             </div>
 
-            {/* 输出目录 */}
             <div className="space-y-1.5">
               <span className="text-[12px] font-medium text-ink-primary block">
-                默认输出目录（分轨 WAV / MIDI）
+                {t("settings.outputDir")}
               </span>
               <div className="flex items-center gap-2">
                 <div
                   title={outputDir}
                   className="flex-1 h-8 rounded-[7px] border border-line bg-canvas px-2.5 flex items-center font-mono text-[12px] text-ink-secondary truncate"
                 >
-                  {outputDir || "项目默认 output/"}
+                  {outputDir || t("settings.defaultOutputDir")}
                 </div>
                 <Button
                   variant="outline"
@@ -480,7 +646,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   icon={<FolderOpen className="w-3.5 h-3.5" />}
                   onClick={() => void handleBrowseOutputDir()}
                 >
-                  选择目录
+                  {t("settings.chooseDir")}
                 </Button>
               </div>
             </div>
@@ -489,14 +655,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           {/* SoundFont 音色库 + 校验 */}
           <div className="space-y-1.5 pt-1">
             <span className="text-[12px] font-medium text-ink-primary block">
-              SoundFont 试听音色库（.sf2 / .sf3 · 留空使用随包 MuseScore General）
+              {t("settings.soundfont")}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <div
                 title={soundfont || settings?.default_soundfont}
                 className="flex-1 min-w-[200px] h-8 rounded-[7px] border border-line bg-canvas px-2.5 flex items-center font-mono text-[12px] text-ink-secondary truncate"
               >
-                {soundfont || `默认随包音色 (${settings?.default_soundfont ?? "MuseScore_General.sf3"})`}
+                {soundfont ||
+                  t("settings.defaultSfDir", {
+                    name: settings?.default_soundfont ?? "MuseScore_General.sf3",
+                  })}
               </div>
               <Button
                 variant="outline"
@@ -504,7 +673,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 icon={<FolderOpen className="w-3.5 h-3.5" />}
                 onClick={() => void handleBrowseSoundfont()}
               >
-                选择音色
+                {t("settings.chooseSf")}
               </Button>
               <Button
                 variant="secondary"
@@ -512,7 +681,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 feedback={sfValidating ? "loading" : "idle"}
                 onClick={() => void handleValidateSoundfont()}
               >
-                校验音色
+                {t("settings.validateSf")}
               </Button>
               {soundfont && (
                 <Button
@@ -525,7 +694,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     await onSaveSettings({ soundfont: "" });
                   }}
                 >
-                  恢复默认
+                  {t("common.reset")}
                 </Button>
               )}
             </div>
@@ -547,9 +716,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           {cacheStats && (
             <div className="rounded-[9px] border border-line bg-canvas p-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-[12px] text-ink-secondary">
-                可清理临时解码、MIDI 预览渲染缓存与运行日志（详细分类可前往「任务队列」页面查看）。
-              </div>
+              <div className="text-[12px] text-ink-secondary">{t("settings.cacheCleanHint")}</div>
               <Button
                 size="sm"
                 variant="outline"
@@ -565,32 +732,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   }
                 }}
               >
-                一键清理全部缓存 ({cacheStats.total_human})
+                {t("settings.cleanAllCacheBtn", { size: cacheStats.total_human })}
               </Button>
             </div>
           )}
         </Card>
 
-        {/* 卡片 4：可折叠高级转写参数（通俗大白话解释） */}
+        {/* 卡片 4：可折叠高级转写参数 */}
         <Card className="overflow-hidden">
           <button
             type="button"
             onClick={() => setAdvOpen((v) => !v)}
             className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-elevated/40 transition-colors"
           >
-            <div className="flex items-center gap-2">
-              <Sliders className="w-4 h-4 text-ink-secondary" />
-              <span className="text-[14px] font-semibold text-ink-primary">
-                进阶微调参数（一般保持默认即可）
+            <div className="flex items-center gap-2 min-w-0">
+              <Sliders className="w-4 h-4 text-ink-secondary shrink-0" />
+              <span className="text-[14px] font-semibold text-ink-primary truncate">
+                {t("settings.advParams")}
               </span>
-              <span className="text-[12px] text-ink-disabled">
-                按键灵敏度 / 忽略极短碎音 / 长音频分段处理规则
+              <span className="text-[12px] text-ink-disabled truncate hidden sm:inline">
+                {t("settings.advHint")}
               </span>
             </div>
             {advOpen ? (
-              <ChevronUp className="w-4 h-4 text-ink-secondary" />
+              <ChevronUp className="w-4 h-4 text-ink-secondary shrink-0" />
             ) : (
-              <ChevronDown className="w-4 h-4 text-ink-secondary" />
+              <ChevronDown className="w-4 h-4 text-ink-secondary shrink-0" />
             )}
           </button>
 
@@ -600,7 +767,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 text-[12px]">
                 <label className="rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-primary">按键触发灵敏度</span>
+                    <span className="font-medium text-ink-primary">{t("settings.advOnset")}</span>
                     <NumericInput
                       step={0.05}
                       min={0.05}
@@ -611,13 +778,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     />
                   </div>
                   <p className="text-[11px] text-ink-secondary leading-relaxed">
-                    数值越小越容易识别轻弹的音（但太低会多出杂音），默认 0.50 最平衡。
+                    {t("settings.advOnsetDesc")}
                   </p>
                 </label>
 
                 <label className="rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-primary">按住保持灵敏度</span>
+                    <span className="font-medium text-ink-primary">{t("settings.advFrame")}</span>
                     <NumericInput
                       step={0.05}
                       min={0.05}
@@ -628,13 +795,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     />
                   </div>
                   <p className="text-[11px] text-ink-secondary leading-relaxed">
-                    控制每个音符持续的时长：数值越小音符延得越长，越大越干脆，默认 0.30。
+                    {t("settings.advFrameDesc")}
                   </p>
                 </label>
 
                 <label className="rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-primary">最短保留音符 (毫秒)</span>
+                    <span className="font-medium text-ink-primary">{t("settings.advMinLen")}</span>
                     <NumericInput
                       step={10}
                       min={10}
@@ -645,13 +812,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     />
                   </div>
                   <p className="text-[11px] text-ink-secondary leading-relaxed">
-                    比这个时长还短的一闪而过杂点直接丢弃（默认 60ms = 0.06 秒）。
+                    {t("settings.advMinLenDesc")}
                   </p>
                 </label>
 
                 <label className="rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-primary">单次识别切片时长 (秒)</span>
+                    <span className="font-medium text-ink-primary">{t("settings.advSegSize")}</span>
                     <NumericInput
                       step={1}
                       min={4}
@@ -662,13 +829,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     />
                   </div>
                   <p className="text-[11px] text-ink-secondary leading-relaxed">
-                    把整首歌切成几秒一段交给 AI 识别（默认 16 秒，太大更耗显存）。
+                    {t("settings.advSegSizeDesc")}
                   </p>
                 </label>
 
-                <label className="rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
+                <label className="sm:col-span-2 lg:col-span-2 rounded-[8px] border border-line bg-canvas p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-ink-primary">切片每次前进长度 (秒)</span>
+                    <span className="font-medium text-ink-primary">{t("settings.advSegHop")}</span>
                     <NumericInput
                       step={1}
                       min={2}
@@ -679,21 +846,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     />
                   </div>
                   <p className="text-[11px] text-ink-secondary leading-relaxed">
-                    建议保持切片长度的一半以对齐 50% 重叠（默认 8 秒）；过小会增加重叠接缝误差并拖慢速度。
+                    {t("settings.advSegHopDesc")}
                   </p>
                 </label>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-[9px] border border-line bg-canvas p-3">
                 <Switch
-                  label="舍弃切片后半段（更稳重但速度减半）"
-                  description="开启后只采用每段前半更可靠的识别结果，减少分段接缝误差"
+                  label={t("settings.advDiscardHalf")}
+                  description={t("settings.advDiscardHalfDesc")}
                   checked={adv.discard_second_half}
                   onChange={(v) => setAdv((p) => ({ ...p, discard_second_half: v }))}
                 />
                 <Switch
-                  label="自动拼接跨段切断的长音"
-                  description="当长按音符正好跨越两段切片边界时自动粘回成一个完整长音（建议开启）"
+                  label={t("settings.advMerge")}
+                  description={t("settings.advMergeDesc")}
                   checked={adv.merge_incomplete}
                   onChange={(v) => setAdv((p) => ({ ...p, merge_incomplete: v }))}
                 />
@@ -706,7 +873,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   icon={<RotateCcw className="w-3.5 h-3.5" />}
                   onClick={() => setAdv(DEFAULT_ADV)}
                 >
-                  恢复默认参数
+                  {t("settings.advReset")}
                 </Button>
                 <Button
                   size="sm"
@@ -714,7 +881,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   feedback={savingAdv ? "loading" : advSaved ? "success" : "idle"}
                   onClick={() => void handleSaveAdv()}
                 >
-                  {advSaved ? "已保存参数" : "保存高级参数"}
+                  {advSaved ? t("settings.advSaved") : t("settings.advSave")}
                 </Button>
               </div>
               </div>
@@ -726,20 +893,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <Card className="p-5 space-y-2.5">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-ink-secondary" />
-            <h2 className="text-[14px] font-semibold text-ink-primary">第三方开源组件与权重许可</h2>
+            <h2 className="text-[14px] font-semibold text-ink-primary">{t("settings.licensesTitle")}</h2>
           </div>
           <ul className="text-[12px] text-ink-secondary space-y-1 leading-relaxed list-disc list-inside">
             <li>
-              <strong>Transkun 2.0 / Demucs / BS-RoFormer / uiverse-io/galaxy</strong>：MIT License
+              <strong>Transkun 2.0 / Demucs / BS-RoFormer / ViperX / BTC-ISMIR19 / RMVPE / uiverse-io/galaxy</strong>：MIT License
             </li>
             <li>
               <strong>Aria-AMT</strong>：Apache-2.0 License
             </li>
             <li>
-              <strong>ByteDance High-Res Piano</strong>：代码 MIT / 权重 CC BY 4.0（Qiuqiang Kong et al.）
+              <strong>ByteDance High-Res Piano</strong>：{t("settings.licByteDance")}
             </li>
             <li>
-              <strong>MuScriptor Medium</strong>：CC BY-NC 4.0（仅限个人学习与非商业用途）
+              <strong>MuScriptor (Medium / Large / GGUF)</strong>：{t("settings.licMuScriptor")}
+            </li>
+            <li>
+              <strong>ADTOF Drum Transcription</strong>：{t("settings.licAdtof")}
+            </li>
+            <li>
+              <strong>FFmpeg (LGPL Build)</strong>：{t("settings.licFfmpeg")}
             </li>
           </ul>
         </Card>

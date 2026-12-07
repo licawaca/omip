@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import sys
 import threading
@@ -23,7 +24,7 @@ from typing import Any
 
 APP_NAME = "omip"
 APP_EN_NAME = "omip"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # 路径解析
@@ -100,6 +101,11 @@ def user_data_dir() -> pathlib.Path:
     if getattr(sys, "frozen", False) or not _is_dir_writable(PROJECT_ROOT):
         return _fallback_localappdata_dir()
     return PROJECT_ROOT / ".user_data"
+
+
+def user_ffmpeg_dir() -> pathlib.Path:
+    """用户目录内零配置安装的 LGPL FFmpeg 目录。"""
+    return user_data_dir() / "tools" / "ffmpeg"
 
 
 USER_DATA_DIR = user_data_dir()
@@ -217,14 +223,14 @@ def default_separation_model() -> str:
     raw = str(load_app_settings().get("separation_model") or "").strip()
     raw = _LEGACY_SEPARATION_MAP.get(raw, raw)
     valid = {k for k, *_ in SEPARATION_MODELS}
-    return raw if raw in valid else "bs_roformer_6s"
+    return raw if raw in valid else "bs_roformer_hyperace_2stage"
 
 
 def set_default_separation_model(key: str) -> str:
     """持久化用户选择的默认分离模型（兼容旧键自动迁移）。"""
     mapped = _LEGACY_SEPARATION_MAP.get(str(key).strip(), str(key).strip())
     valid = {k for k, *_ in SEPARATION_MODELS}
-    chosen = mapped if mapped in valid else "bs_roformer_6s"
+    chosen = mapped if mapped in valid else "bs_roformer_hyperace_2stage"
     update_app_settings({"separation_model": chosen})
     return chosen
 
@@ -232,12 +238,34 @@ def set_default_separation_model(key: str) -> str:
 def default_transcription_engine() -> str:
     """读取默认钢琴转写引擎（默认 ``ensemble_pro``）。"""
     raw = str(load_app_settings().get("transcription_engine") or "").strip()
-    valid = {"ensemble_pro", "transkun", "aria_amt", "bytedance_hr", "muscriptor_medium"}
+    valid = {
+        "ensemble_ultra",
+        "ensemble_pro",
+        "transkun",
+        "aria_amt",
+        "bytedance_hr",
+        "muscriptor_medium",
+        "muscriptor_large",
+        "muscriptor_gguf",
+        "vocal_rmvpe",
+        "drum_adtof",
+    }
     return raw if raw in valid else "ensemble_pro"
 
 
 def set_default_transcription_engine(key: str) -> str:
-    valid = {"ensemble_pro", "transkun", "aria_amt", "bytedance_hr", "muscriptor_medium"}
+    valid = {
+        "ensemble_ultra",
+        "ensemble_pro",
+        "transkun",
+        "aria_amt",
+        "bytedance_hr",
+        "muscriptor_medium",
+        "muscriptor_large",
+        "muscriptor_gguf",
+        "vocal_rmvpe",
+        "drum_adtof",
+    }
     chosen = key if key in valid else "ensemble_pro"
     update_app_settings({"transcription_engine": chosen})
     return chosen
@@ -282,15 +310,49 @@ def set_disable_animations(enabled: bool) -> bool:
     return val
 
 
+def highlight_repaired_notes_enabled() -> bool:
+    """是否始终以黄色高亮局部重扒新增/改动音符（默认 False = 仅悬停顶部淡黄条时高亮）。"""
+    raw = load_app_settings().get("highlight_repaired_notes")
+    if isinstance(raw, bool):
+        return raw
+    return False
+
+
+def set_highlight_repaired_notes(enabled: bool) -> bool:
+    val = bool(enabled)
+    update_app_settings({"highlight_repaired_notes": val})
+    return val
+
+
+SUPPORTED_LANGUAGES: tuple[str, ...] = ("zh-CN", "en", "zh-TW", "ja", "ru")
+
+
+def default_language() -> str:
+    """读取用户界面语言偏好（非法值自动回退简体中文 ``zh-CN``）。"""
+    raw = str(load_app_settings().get("language") or "").strip()
+    return raw if raw in SUPPORTED_LANGUAGES else "zh-CN"
+
+
+def set_default_language(lang: str) -> str:
+    cleaned = str(lang or "").strip()
+    chosen = cleaned if cleaned in SUPPORTED_LANGUAGES else "zh-CN"
+    update_app_settings({"language": chosen})
+    return chosen
+
+
 def default_device_pref() -> str:
-    """读取首选计算设备（auto / cuda / cpu）。"""
+    """读取首选计算设备（auto / cuda / xpu / cpu）。"""
     raw = str(load_app_settings().get("device") or "auto").strip().lower()
-    return raw if raw in {"auto", "cuda", "cpu"} else "auto"
+    if raw == "rocm":
+        raw = "cuda"
+    return raw if raw in {"auto", "cuda", "xpu", "cpu"} else "auto"
 
 
 def set_default_device_pref(device: str) -> str:
     raw = str(device or "auto").strip().lower()
-    chosen = raw if raw in {"auto", "cuda", "cpu"} else "auto"
+    if raw == "rocm":
+        raw = "cuda"
+    chosen = raw if raw in {"auto", "cuda", "xpu", "cpu"} else "auto"
     update_app_settings({"device": chosen})
     return chosen
 
@@ -492,7 +554,14 @@ DEMUCS_SOURCES = ["drums", "bass", "other", "vocals"]
 
 #: 音源分离模型选项：(model_key, 界面场景名, 底层模型名, 最低推荐显存档位)
 SEPARATION_MODELS: tuple[tuple[str, str, str, str], ...] = (
-    ("bs_roformer_6s", "BS-RoFormer 6 轨（旗舰 · 含钢琴推荐）", "bs_roformer_6s", "6g"),
+    ("bs_roformer_hyperace_2stage", "两阶段超净 6 轨 · HyperACE v2（日常默认 · 流行首选）", "bs_roformer_hyperace_2stage", "6g"),
+    ("bs_roformer_resurrection_2stage", "两阶段超净 6 轨 · Resurrection（难啃流行混音备选）", "bs_roformer_resurrection_2stage", "6g"),
+    ("bs_roformer_6s", "BS-RoFormer 6 轨（单阶段高速 · 含钢琴）", "bs_roformer_6s", "6g"),
+    ("bs_roformer_hyperace", "BS-RoFormer HyperACE v2 2 轨（伴奏 / 人声主力）", "bs_roformer_hyperace", "6g"),
+    ("bs_roformer_resurrection", "BS-RoFormer Resurrection 2 轨（伴奏专精 · 难啃混音）", "bs_roformer_resurrection", "6g"),
+    ("bs_roformer_revive2", "BS-RoFormer Revive 2 2 轨（超低串音去人声）", "bs_roformer_revive2", "6g"),
+    ("bs_roformer_sw_2stage", "两阶段超净 6 轨 · ViperX（经典兼容）", "bs_roformer_sw_2stage", "6g"),
+    ("bs_roformer_vocals", "BS-RoFormer ViperX 2 轨（经典人声 / 伴奏）", "bs_roformer_vocals", "6g"),
     ("bs_roformer_4s", "BS-RoFormer 4 轨（超精分离）", "bs_roformer_4s", "6g"),
     ("demucs_ft", "Demucs htdemucs_ft（经典 4 轨）", "htdemucs_ft", "6g"),
     ("demucs", "Demucs htdemucs（轻量 4 轨）", "htdemucs", "4g"),
@@ -500,10 +569,50 @@ SEPARATION_MODELS: tuple[tuple[str, str, str, str], ...] = (
 
 #: 工作台紧凑下拉框短名
 SEPARATION_MODEL_SHORT_LABELS: dict[str, str] = {
+    "bs_roformer_hyperace_2stage": "HyperACE 超净 6 轨",
+    "bs_roformer_resurrection_2stage": "Resurrection 超净 6 轨",
+    "bs_roformer_sw_2stage": "ViperX 两阶段 6 轨",
     "bs_roformer_6s": "BS-RoFormer 6 轨",
+    "bs_roformer_hyperace": "HyperACE v2 2 轨",
+    "bs_roformer_resurrection": "Resurrection 2 轨",
+    "bs_roformer_revive2": "Revive 2 超净 2 轨",
+    "bs_roformer_vocals": "BS-RoFormer 2 轨人声",
     "bs_roformer_4s": "BS-RoFormer 4 轨",
     "demucs_ft": "Demucs htdemucs_ft",
     "demucs": "Demucs htdemucs",
+}
+
+#: 全站统一模型精度等级（S / A+ / A / B / C）
+MODEL_QUALITY_TIERS: dict[str, str] = {
+    # 分轨与预处理模型
+    "bs_roformer_hyperace_2stage": "S",
+    "bs_roformer_resurrection_2stage": "S",
+    "bs_roformer_hyperace": "S",
+    "bs_roformer_resurrection": "S",
+    "bs_roformer_revive2": "S",
+    "bs_roformer_sw_2stage": "S",
+    "bs_roformer_6s": "S",
+    "bs_roformer_vocals": "S",
+    "dereverb_mel_band_roformer": "S",
+    "bs_roformer_4s": "A+",
+    "demucs_ft": "B",
+    "demucs": "C",
+    # 音频转 MIDI / 乐理专精模型
+    "ensemble_ultra": "S",
+    "ensemble_pro": "S",
+    "muscriptor_large": "S",
+    "muscriptor_medium": "S",
+    "muscriptor_gguf": "S",
+    "muscriptor_gguf_large": "S",
+    "muscriptor_gguf_medium": "A+",
+    "muscriptor_gguf_small": "B",
+    "aria_amt": "A+",
+    "btc_chord": "A+",
+    "vocal_rmvpe": "A+",
+    "drum_adtof": "A+",
+    "transkun": "A",
+    "beat_this": "A",
+    "bytedance_hr": "B",
 }
 
 #: 模型推荐最低显存档位：cpu / 4g / 6g / 8g
@@ -511,11 +620,24 @@ MODEL_MIN_TIER: dict[str, str] = {
     "transkun": "cpu",
     "aria_amt": "4g",
     "bytedance_hr": "4g",
+    "bs_roformer_hyperace": "6g",
+    "bs_roformer_resurrection": "6g",
+    "bs_roformer_revive2": "6g",
     "bs_roformer_6s": "6g",
+    "bs_roformer_vocals": "6g",
     "bs_roformer_4s": "6g",
+    "dereverb_mel_band_roformer": "6g",
     "demucs_ft": "6g",
     "demucs": "4g",
     "muscriptor_medium": "6g",
+    "muscriptor_large": "8g",
+    "muscriptor_gguf_small": "cpu",
+    "muscriptor_gguf_medium": "4g",
+    "muscriptor_gguf_large": "6g",
+    "beat_this": "cpu",
+    "btc_chord": "cpu",
+    "vocal_rmvpe": "cpu",
+    "drum_adtof": "cpu",
 }
 
 # 各模型在「模型存放根目录」下的主权重相对路径：下载落盘与存在性检测共用。
@@ -523,11 +645,27 @@ MODEL_WEIGHT_RELATIVE: dict[str, pathlib.Path] = {
     "transkun": pathlib.Path("transkun") / "2.0.pt",
     "aria_amt": pathlib.Path("aria_amt") / "piano-medium-double-1.0.safetensors",
     "bytedance_hr": pathlib.Path("bytedance_hr") / "CRNN_note_F1=0.9677_pedal_F1=0.9186.pth",
+    "bs_roformer_hyperace": pathlib.Path("bs_roformer_hyperace") / "bs_roformer_inst_hyperacev2.ckpt",
+    "bs_roformer_resurrection": pathlib.Path("bs_roformer_resurrection") / "BS-Roformer-Resurrection-Inst.ckpt",
+    "bs_roformer_revive2": pathlib.Path("bs_roformer_revive2") / "bs_roformer_revive2.ckpt",
     "bs_roformer_6s": pathlib.Path("bs_roformer_6s") / "BS-Rofo-SW-Fixed.ckpt",
+    "bs_roformer_vocals": pathlib.Path("bs_roformer_vocals") / "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "bs_roformer_4s": pathlib.Path("bs_roformer_4s") / "model_bs_roformer_ep_17_sdr_9.6568.ckpt",
+    "dereverb_mel_band_roformer": (
+        pathlib.Path("dereverb_mel_band_roformer")
+        / "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    ),
     "demucs": pathlib.Path("demucs") / "htdemucs.th",
     "demucs_ft": pathlib.Path("demucs_ft") / "f7e0c4bc-ba3fe64a.th",
     "muscriptor_medium": pathlib.Path("muscriptor") / "model.safetensors",
+    "muscriptor_large": pathlib.Path("muscriptor_large") / "model.safetensors",
+    "muscriptor_gguf_small": pathlib.Path("muscriptor_gguf") / "muscriptor-small-f16.gguf",
+    "muscriptor_gguf_medium": pathlib.Path("muscriptor_gguf") / "muscriptor-medium-f16.gguf",
+    "muscriptor_gguf_large": pathlib.Path("muscriptor_gguf") / "muscriptor-large-f16.gguf",
+    "beat_this": pathlib.Path("beat_this") / "final0.ckpt",
+    "btc_chord": pathlib.Path("btc_chord") / "btc_model_large_voca.pt",
+    "vocal_rmvpe": pathlib.Path("rmvpe") / "rmvpe.pt",
+    "drum_adtof": pathlib.Path("adtof") / "adtof_frame_rnn_pytorch_weights.pth",
 }
 
 _DEMUCS_FT_FILES = (
@@ -575,6 +713,114 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         "license": "CC BY 4.0",
         "note": "和弦与延音踏板识别稳定，既是独立引擎也是三模型融合核心成员。",
     },
+    "bs_roformer_hyperace": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_hyperace") / "bs_roformer_inst_hyperacev2.ckpt",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-HyperACE/resolve/main/v2_inst/bs_roformer_inst_hyperacev2.ckpt",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-HyperACE/resolve/main/v2_inst/bs_roformer_inst_hyperacev2.ckpt",
+                    "https://huggingface.co/pcunwa/BS-Roformer-HyperACE/resolve/main/v2_inst/bs_roformer_inst_hyperacev2.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_hyperace") / "config.yaml",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-HyperACE/raw/main/v2_inst/config.yaml",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-HyperACE/raw/main/v2_inst/config.yaml",
+                    "https://huggingface.co/pcunwa/BS-Roformer-HyperACE/raw/main/v2_inst/config.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "日常主力 S 旗舰：BS-RoFormer HyperACE v2（MVSEP Multisong 人声 11.39 / 伴奏 17.70 dB），可单独拆 2 轨或作为两阶段超净 6 轨的一阶段去人声引擎。",
+    },
+    "bs_roformer_resurrection": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_resurrection") / "BS-Roformer-Resurrection-Inst.ckpt",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-Resurrection/resolve/main/BS-Roformer-Resurrection-Inst.ckpt",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-Resurrection/resolve/main/BS-Roformer-Resurrection-Inst.ckpt",
+                    "https://huggingface.co/pcunwa/BS-Roformer-Resurrection/resolve/main/BS-Roformer-Resurrection-Inst.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_resurrection") / "BS-Roformer-Resurrection-Inst-Config.yaml",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-Resurrection/raw/main/BS-Roformer-Resurrection-Inst-Config.yaml",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-Resurrection/raw/main/BS-Roformer-Resurrection-Inst-Config.yaml",
+                    "https://huggingface.co/pcunwa/BS-Roformer-Resurrection/raw/main/BS-Roformer-Resurrection-Inst-Config.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "难啃流行混音备选：BS-RoFormer Resurrection 伴奏专精（约 195 MB），对厚和声、强压缩流行歌去人声干脆且较少误伤钢琴音头。",
+    },
+    "bs_roformer_revive2": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_revive2") / "bs_roformer_revive2.ckpt",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-Revive/resolve/main/bs_roformer_revive2.ckpt",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-Revive/resolve/main/bs_roformer_revive2.ckpt",
+                    "https://huggingface.co/pcunwa/BS-Roformer-Revive/resolve/main/bs_roformer_revive2.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_revive2") / "config.yaml",
+                "urls": [
+                    "https://hf-mirror.com/pcunwa/BS-Roformer-Revive/raw/main/config.yaml",
+                    "https://hf-cdn.sufy.com/pcunwa/BS-Roformer-Revive/raw/main/config.yaml",
+                    "https://huggingface.co/pcunwa/BS-Roformer-Revive/raw/main/config.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "超低串音专精（Bleedless 极高）：BS-RoFormer Revive 2（约 610 MB），人声残留极少，适合极致清人声场景。",
+    },
+    "dereverb_mel_band_roformer": {
+        "files": [
+            {
+                "rel": pathlib.Path("dereverb_mel_band_roformer") / "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+                "urls": [
+                    "https://hf-mirror.com/anvuew/dereverb_mel_band_roformer/resolve/main/dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+                    "https://hf-cdn.sufy.com/anvuew/dereverb_mel_band_roformer/resolve/main/dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+                    "https://huggingface.co/anvuew/dereverb_mel_band_roformer/resolve/main/dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("dereverb_mel_band_roformer") / "dereverb_mel_band_roformer_anvuew.yaml",
+                "urls": [
+                    "https://hf-mirror.com/anvuew/dereverb_mel_band_roformer/raw/main/dereverb_mel_band_roformer_anvuew.yaml",
+                    "https://hf-cdn.sufy.com/anvuew/dereverb_mel_band_roformer/raw/main/dereverb_mel_band_roformer_anvuew.yaml",
+                    "https://huggingface.co/anvuew/dereverb_mel_band_roformer/raw/main/dereverb_mel_band_roformer_anvuew.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "GPL-3.0",
+        "note": "独立「去混响」预处理开关模型（anvuew less-aggressive 18.81 dB）：温和收干大厅/Live 回声而不压垮立体声钢琴声像，可挂在分轨或原曲直转之前执行。",
+    },
     "bs_roformer_6s": {
         "files": [
             {
@@ -607,6 +853,35 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         "sha256": None,
         "license": "MIT",
         "note": "默认首选：可将歌曲拆成钢琴、吉他、人声、鼓组、贝斯与其他乐器共 6 轨。",
+    },
+    "bs_roformer_vocals": {
+        "files": [
+            {
+                "rel": pathlib.Path("bs_roformer_vocals") / "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                "urls": [
+                    "https://hf-mirror.com/Eddycrack864/Music-Source-Separation-Training/resolve/main/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                    "https://ghfast.top/https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                    "https://huggingface.co/Eddycrack864/Music-Source-Separation-Training/resolve/main/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                    "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("bs_roformer_vocals") / "model_bs_roformer_ep_317_sdr_12.9755.yaml",
+                "urls": [
+                    "https://hf-mirror.com/Eddycrack864/Music-Source-Separation-Training/raw/main/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+                    "https://ghfast.top/https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/main/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+                    "https://huggingface.co/Eddycrack864/Music-Source-Separation-Training/raw/main/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+                    "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/main/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "BS-RoFormer ViperX-1297 旗舰 2 轨模型（SDR 12.98 dB），既可单独极净分离人声/伴奏，也可配合 6 轨做两阶段超净去人声分离。",
     },
     "bs_roformer_4s": {
         "files": [
@@ -693,6 +968,113 @@ MODEL_DOWNLOAD_SOURCES: dict[str, dict[str, Any]] = {
         "package": None,
         "sha256": None,
         "note": "多乐器高精度大模型，需先通过 4 步向导绑定 Hugging Face Read 密钥方可使用。",
+    },
+    "muscriptor_large": {
+        "requires_token": True,
+        "hf_repo": "MuScriptor/muscriptor-large",
+        "license": "CC BY-NC 4.0",
+        "files": [
+            {
+                "rel": pathlib.Path("muscriptor_large") / "model.safetensors",
+                "urls": [
+                    "https://hf-mirror.com/MuScriptor/muscriptor-large/resolve/main/model.safetensors",
+                    "https://huggingface.co/MuScriptor/muscriptor-large/resolve/main/model.safetensors",
+                ],
+                "sha256": None,
+            },
+            {
+                "rel": pathlib.Path("muscriptor_large") / "config.json",
+                "urls": [
+                    "https://hf-mirror.com/MuScriptor/muscriptor-large/resolve/main/config.json",
+                    "https://huggingface.co/MuScriptor/muscriptor-large/resolve/main/config.json",
+                ],
+                "sha256": None,
+            },
+        ],
+        "urls": [],
+        "package": None,
+        "sha256": None,
+        "note": "1.4B 参数 48 层旗舰多乐器大模型（BF16 显存约 3.5 GB 适配 8G 显卡），复杂混合编曲与细节远超 Medium（需绑定 HF Read 密钥）。",
+    },
+    "muscriptor_gguf_small": {
+        "requires_token": False,
+        "optional_token": True,
+        "hf_repo": "DamRsn/muscriptor-gguf",
+        "license": "CC BY-NC 4.0",
+        "urls": [
+            "https://hf-mirror.com/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-small-f16.gguf",
+            "https://huggingface.co/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-small-f16.gguf",
+        ],
+        "package": None,
+        "sha256": None,
+        "note": "原生 GGUF+Vulkan 轻量多乐器权重（约 200 MB），免 PyTorch/免 Token，适合核显或纯 CPU。",
+    },
+    "muscriptor_gguf_medium": {
+        "requires_token": False,
+        "optional_token": True,
+        "hf_repo": "DamRsn/muscriptor-gguf",
+        "license": "CC BY-NC 4.0",
+        "urls": [
+            "https://hf-mirror.com/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-medium-f16.gguf",
+            "https://huggingface.co/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-medium-f16.gguf",
+        ],
+        "package": None,
+        "sha256": None,
+        "note": "原生 GGUF+Vulkan 主力均衡多乐器权重（约 590 MB），A/I/N 全显卡通用加速且支持流式实时出音。",
+    },
+    "muscriptor_gguf_large": {
+        "requires_token": False,
+        "optional_token": True,
+        "hf_repo": "DamRsn/muscriptor-gguf",
+        "license": "CC BY-NC 4.0",
+        "urls": [
+            "https://hf-mirror.com/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-large-f16.gguf",
+            "https://huggingface.co/DamRsn/muscriptor-gguf/resolve/main/v1/muscriptor-large-f16.gguf",
+        ],
+        "package": None,
+        "sha256": None,
+        "note": "原生 GGUF+Vulkan 旗舰 1.4B 多乐器权重（约 2.6 GB），免 PyTorch 享旗舰全乐器转写精度。",
+    },
+    "beat_this": {
+        "urls": [
+            "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt",
+        ],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "CPJKU 深度学习节拍、强拍与拍号追踪模型（约 80 MB），离线未下载时自动使用 librosa 节拍兜底。",
+    },
+    "btc_chord": {
+        "urls": [
+            "https://hf-mirror.com/puar-playground/btc-chord/resolve/main/btc_model_large_voca.pt",
+            "https://huggingface.co/puar-playground/btc-chord/resolve/main/btc_model_large_voca.pt",
+        ],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "BTC-ISMIR19 神经网络 170 类大词表和弦识别模型（约 12 MB），精准识别 maj7/m7/add9/sus4 等复杂和弦；未下载时自动回退模板匹配。",
+    },
+    "vocal_rmvpe": {
+        "urls": [
+            "https://hf-mirror.com/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt",
+            "https://hf-mirror.com/IAHispano/Applio/resolve/main/Resources/rmvpe.pt",
+            "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt",
+            "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/rmvpe.pt",
+        ],
+        "package": None,
+        "sha256": None,
+        "license": "MIT",
+        "note": "RMVPE 人声主旋律专精模型（约 173 MB），抗混响/抗伴奏提取高准度人声 F0 并转为单声部 MIDI，适合配合人声分轨使用。",
+    },
+    "drum_adtof": {
+        "urls": [
+            "https://ghfast.top/https://raw.githubusercontent.com/xavriley/ADTOF-pytorch/main/data/adtof_frame_rnn_pytorch_weights.pth",
+            "https://raw.githubusercontent.com/xavriley/ADTOF-pytorch/main/data/adtof_frame_rnn_pytorch_weights.pth",
+        ],
+        "package": None,
+        "sha256": None,
+        "license": "CC BY-NC-SA 4.0",
+        "note": "ADTOF Frame-RNN 鼓组专精转写模型（约 3.6 MB），高准度识别底鼓、军鼓、踩镲、桶鼓与吊镲并生成 GM Channel 10 鼓轨。",
     },
 }
 
@@ -962,6 +1344,26 @@ def bytedance_weight_path() -> pathlib.Path:
     return model_weight_path("bytedance_hr")
 
 
+def beat_this_weight_path() -> pathlib.Path:
+    """Beat This 深度学习节拍追踪权重路径。"""
+    return model_weight_path("beat_this")
+
+
+def btc_chord_weight_path() -> pathlib.Path:
+    """BTC-ISMIR19 170 类神经网络和弦识别权重路径。"""
+    return model_weight_path("btc_chord")
+
+
+def rmvpe_weight_path() -> pathlib.Path:
+    """RMVPE 人声主旋律权重路径。"""
+    return model_weight_path("vocal_rmvpe")
+
+
+def adtof_weight_path() -> pathlib.Path:
+    """ADTOF 鼓组专精权重路径。"""
+    return model_weight_path("drum_adtof")
+
+
 def roformer_weight_and_config(model_key: str) -> tuple[pathlib.Path, pathlib.Path]:
     """返回 RoFormer 的 (ckpt_path, yaml_path)。"""
     reqs = model_required_files(model_key)
@@ -971,8 +1373,44 @@ def roformer_weight_and_config(model_key: str) -> tuple[pathlib.Path, pathlib.Pa
 
 
 def muscriptor_model_dir() -> pathlib.Path:
-    """MuScriptor 模型统一定向目录：``model_root_dir() / "muscriptor"``。"""
+    """MuScriptor Medium 模型统一定向目录：``model_root_dir() / "muscriptor"``。"""
     return model_root_dir() / "muscriptor"
+
+
+def muscriptor_large_model_dir() -> pathlib.Path:
+    """MuScriptor Large (1.4B) 模型统一定向目录：``model_root_dir() / "muscriptor_large"``。"""
+    return model_root_dir() / "muscriptor_large"
+
+
+def muscriptor_gguf_dir() -> pathlib.Path:
+    """MuScriptor GGUF 原生权重目录：``model_root_dir() / "muscriptor_gguf"``。"""
+    return model_root_dir() / "muscriptor_gguf"
+
+
+def find_muscriptor_gguf_binary() -> pathlib.Path | None:
+    """定位独立原生 muscriptor-gguf Sidecar 可执行文件。"""
+    env_bin = str(os.environ.get("OMIP_MUSCRIPTOR_GGUF_BIN") or "").strip()
+    if env_bin:
+        p = pathlib.Path(env_bin).expanduser()
+        if p.is_file():
+            return p
+
+    candidates = [
+        PROJECT_ROOT / "bin" / "omip-muscriptor-gguf.exe",
+        user_data_dir() / "bin" / "omip-muscriptor-gguf.exe",
+        PROJECT_ROOT / "bin" / "omip-muscriptor-gguf",
+        PROJECT_ROOT / "bin" / "muscriptor.exe",
+        user_data_dir() / "bin" / "muscriptor.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    for exe_name in ("omip-muscriptor-gguf", "muscriptor-cli", "muscriptor"):
+        found = shutil.which(exe_name)
+        if found:
+            return pathlib.Path(found)
+    return None
 
 
 def demucs_repo_dir(model_key: str = "demucs") -> pathlib.Path:
@@ -1045,6 +1483,9 @@ def ffmpeg_env(extra_path: os.PathLike | str | None = None) -> dict[str, str]:
     if extra_path is not None:
         parts.insert(0, str(extra_path))
     parts.insert(0, str(FFMPEG_DIR))
+    uff = user_ffmpeg_dir()
+    if uff.is_dir():
+        parts.insert(0, str(uff))
     env["PATH"] = os.pathsep.join(p for p in parts if p)
     # demucs 权重已本地缓存，禁止联网检查（本机 HF 不可达）
     env.setdefault("HF_HUB_OFFLINE", "1")
@@ -1055,17 +1496,18 @@ def ffmpeg_env(extra_path: os.PathLike | str | None = None) -> dict[str, str]:
 def patch_runtime_env() -> None:
     """把 ffmpeg 目录写回当前进程 PATH（demucs/pydub 直接依赖 PATH）。"""
     parts = [str(FFMPEG_DIR), os.environ.get("PATH", "")]
+    uff = user_ffmpeg_dir()
+    if uff.is_dir():
+        parts.insert(0, str(uff))
     os.environ["PATH"] = os.pathsep.join(p for p in parts if p)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TORCH_HOME", str(model_root_dir()))
 
 
 def is_cuda_available() -> bool:
-    try:
-        import torch  # noqa: PLC0415
-    except Exception:
-        return False
-    return bool(torch.cuda.is_available())
+    from .core.gpu import detect_gpu_backend  # noqa: PLC0415
+
+    return detect_gpu_backend() in ("cuda", "rocm", "xpu")
 
 
 def default_device() -> str:

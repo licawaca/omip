@@ -190,7 +190,7 @@ def _fetch_json(url: str, timeout: int = 12) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "omip-updater/1.0.1",
+            "User-Agent": "omip-updater/1.1.0",
             "Accept": "application/json",
         },
     )

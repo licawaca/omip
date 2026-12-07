@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::i18n::{detect_lang, strings};
 use crate::win_job::{check_webview2_installed, is_setup_locked, show_message_box};
 
 #[cfg(windows)]
@@ -56,30 +57,34 @@ pub fn ensure_webview2(app_root: &Path) -> Result<(), String> {
             Ok(status) if status.success() && check_webview2_installed() => return Ok(()),
             Ok(_) => {}
             Err(e) => {
-                let msg = format!("启动内置 WebView2 安装器失败: {e}");
-                show_message_box("WebView2 安装失败", &msg, true);
+                let s = strings(detect_lang(Some(app_root)));
+                let msg = format!("{}: {e}", s.webview2_install_fail_prefix);
+                show_message_box(s.webview2_install_fail_title, &msg, true);
                 return Err(msg);
             }
         }
     }
 
+    let s = strings(detect_lang(Some(app_root)));
     show_message_box(
-        "缺少 WebView2 运行时",
-        "未检测到 Microsoft Edge WebView2 Runtime（Win10 老版本需补装）。\n\n请先安装 WebView2 Evergreen Bootstrapper 后重新启动 omip。",
+        s.webview2_missing_title,
+        s.webview2_missing_body,
         true,
     );
-    Err("缺少 Microsoft Edge WebView2 Runtime".to_string())
+    Err(s.webview2_missing_title.to_string())
 }
 
 /// 检查 .venv 与全部必需 Python 依赖；缺失或增量更新未完成时自动调用 setup.ps1 -IncrementalUpdate
 pub fn ensure_python_env(app_root: &Path) -> Result<PathBuf, String> {
+    let lang = detect_lang(Some(app_root));
+    let s = strings(lang);
     if is_setup_locked(app_root) {
         show_message_box(
-            "环境安装正在进行中",
-            "检测到安装/修复脚本正在运行中，请等待环境部署窗口完成后再启动 omip。",
+            s.setup_locked_title,
+            s.setup_locked_body,
             false,
         );
-        return Err("环境安装锁被占用".to_string());
+        return Err(s.setup_locked_title.to_string());
     }
 
     let py = app_root.join(".venv").join("Scripts").join("python.exe");
@@ -101,8 +106,8 @@ pub fn ensure_python_env(app_root: &Path) -> Result<PathBuf, String> {
     }
 
     if !setup_ps1.is_file() {
-        let msg = format!("Python 环境不完整且未找到安装脚本: {}", setup_ps1.display());
-        show_message_box("omip 环境缺失", &msg, true);
+        let msg = format!("{}: {}", s.env_missing_prefix, setup_ps1.display());
+        show_message_box(s.env_missing_title, &msg, true);
         return Err(msg);
     }
 
@@ -117,30 +122,32 @@ pub fn ensure_python_env(app_root: &Path) -> Result<PathBuf, String> {
     ])
     .arg(&setup_ps1)
     .arg("-IncrementalUpdate")
+    .arg("-Lang")
+    .arg(lang.code())
     .arg("-InstallOnly")
     .current_dir(app_root);
 
     let status = match cmd.status() {
-        Ok(s) => s,
+        Ok(st) => st,
         Err(e) => {
-            let msg = format!("启动环境修复脚本失败: {e}");
-            show_message_box("omip 环境修复失败", &msg, true);
+            let msg = format!("{}: {e}", s.env_repair_fail_prefix);
+            show_message_box(s.env_repair_fail_title, &msg, true);
             return Err(msg);
         }
     };
 
     if !status.success() {
         show_message_box(
-            "omip 环境初始化未完成",
-            "Python 运行环境部署未完成，请检查网络或显卡驱动状态后重试。",
+            s.env_init_incomplete_title,
+            s.env_init_incomplete_body,
             true,
         );
-        return Err("setup.ps1 执行失败".to_string());
+        return Err("setup.ps1 failed".to_string());
     }
 
     if !py.is_file() {
-        let msg = "setup.ps1 已退出，但仍未生成 .venv\\Scripts\\python.exe".to_string();
-        show_message_box("omip 环境初始化异常", &msg, true);
+        let msg = s.env_init_abnormal_body.to_string();
+        show_message_box(s.env_init_abnormal_title, &msg, true);
         return Err(msg);
     }
 

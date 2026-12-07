@@ -14,7 +14,7 @@ Copyright (c) 2026 omip contributors
 3. 说明：用户使用本软件处理自身合法拥有版权或已获合法授权的音频所生成的 MIDI / 分轨文件，其权益归原音频权利人及用户依法享有，不受本软件禁售条款限制；但不得据此销售或转卖本软件本身。
 
 三、第三方组件声明
-本许可协议仅适用于 omip 项目自身原创代码与打包发行物，不改变本软件所依赖的第三方开源组件（如 PySide6、Demucs、Transkun、Aria-AMT 推理适配代码、内置音色库 MuseScore_General.sf3 等）及各 AI 模型权重原本所遵循的开源许可证。相关组件的许可信息详见随附的 THIRD_PARTY_LICENSES.md 及 src/midi_ai/resources/licenses/ 目录。
+本许可协议仅适用于 omip 项目自身原创代码与打包发行物，不改变本软件所依赖的第三方开源组件（如 Tauri、Demucs、Transkun、Aria-AMT 推理适配代码、内置音色库 MuseScore_General.sf3 等）及各 AI 模型权重原本所遵循的开源许可证。相关组件的许可信息详见随附的 THIRD_PARTY_LICENSES.md 及 src/midi_ai/resources/licenses/ 目录。
 
 四、免责声明
 本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性及非侵权担保。在任何情况下，作者或版权持有人均不对因使用或无法使用本软件而引起的任何索赔、损害或其他责任承担责任。

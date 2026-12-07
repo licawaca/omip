@@ -1,5 +1,5 @@
 ﻿; =============================================================================
-; MIDI AI Studio 标准 Windows 图形向导安装包（Inno Setup 6）
+; omip 标准 Windows 图形向导安装包（Inno Setup 6 · 5 语言合一）
 ;
 ; 用法（推荐经构建脚本调用）：
 ;   pwsh -File build\build_installer.ps1
@@ -7,16 +7,12 @@
 ; 手动编译：
 ;   ISCC.exe build\installer.iss
 ;
-; 注意：本文件含中文字面量，必须以 UTF-8 with BOM 保存后编译；
+; 注意：本文件含多语言字面量，必须以 UTF-8 with BOM 保存后编译；
 ;       build_installer.ps1 会在调用 ISCC 前自动补齐 BOM。
-;
-; 安装流程：双击 -> 许可 -> 下一步 -> 选择目录 -> 自动检测显卡并预选档位
-;           -> 安装 -> 自动执行 bootstrap\setup.ps1 拉取匹配依赖
-;           -> 勾选“立即运行 MIDI AI Studio” -> 完成。
 ; =============================================================================
 
 #define MyAppName "omip"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "omip"
 ; ISPP 会把单花括号当作常量引用展开，字面花括号必须双写
 #define AppGuid "{{8F6C4B2E-1F2A-4C3D-9E8B-7A5D3C2B1A09}}"
@@ -49,33 +45,210 @@ SolidCompression=yes
 WizardStyle=modern
 ; 仅当前用户安装，无需管理员权限，安装路径可由向导自由修改
 PrivilegesRequired=lowest
-ShowLanguageDialog=no
-; 单实例互斥量：必须与 src\midi_ai\single_instance.py 的 APP_MUTEX_NAME 完全一致。
-; 安装 / 卸载 / 覆盖安装前据此判定软件是否还在运行：仍在运行则明确弹窗要求先关闭，
-; 并由 CloseApplications 负责结束进程——避免 .venv 被 pythonw.exe 占用时
-; [UninstallDelete] 的 filesandordirs 静默跳过、卸载却提示「已完成」。
+; 图形安装时按系统 UI 语言预选，同时允许用户切换 5 种向导语言（/SILENT 与 /VERYSILENT 自动跳过）
+ShowLanguageDialog=yes
+LanguageDetectionMethod=uilanguage
+; 单实例互斥量：必须与 Tauri 宿主（src-tauri/src/main.rs）中的 APP_MUTEX_NAME 完全一致。
 AppMutex=Global\MIDI_AI_Studio_App_Running
 CloseApplications=yes
-; 关闭范围：持有互斥量的进程及其加载的全部文件（含 .venv）都要释放
 CloseApplicationsFilter=all
-; 不自动拉起刚被关闭的旧实例：[Run] 的「立即运行」已负责启动新版本
 RestartApplications=no
 
 [Languages]
-; Inno Setup 官方安装包自带简体中文语言文件
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Default.isl,languages\ChineseTraditional.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
-RunSetupEnv=配置运行环境（按所选显卡档位下载并安装依赖）
-RunAppNow=立即运行 omip
-GpuPageTitle=硬件与下载源
-GpuPageDesc=向导已通过 WMI 读取本机显卡并自动预选 PyTorch 运行档位，您可以手动调整。
-GpuInfoCaption=检测到的显示适配器：
-MirrorCaption=依赖下载源：
-GpuChoiceCaption=PyTorch 运行档位：
+; ---------------------------------------------------------------------------
+; 简体中文 (zh-CN)
+; ---------------------------------------------------------------------------
+chinesesimplified.RunSetupEnv=配置运行环境（按所选显卡档位下载并安装依赖）
+chinesesimplified.RunUpgradeSync=正在检查并增量同步新增依赖...
+chinesesimplified.RunAppNow=立即运行 omip
+chinesesimplified.IconLaunchComment=启动 omip
+chinesesimplified.IconReconfigure=切换显卡或修复环境
+chinesesimplified.IconReconfigureComment=重新选择显卡档位并修复/补装运行环境
+chinesesimplified.IconUninstall=卸载 omip
+chinesesimplified.IconUninstallComment=卸载 omip
+chinesesimplified.OldVersionFallback=旧版本
+chinesesimplified.SameVersionPrompt=已检测到本机已安装相同版本 omip %1（位于：%2）。%n%n是否重新安装？%n（重新安装仅覆盖程序文件，不会清除您的用户数据、设置、已下载模型与加速环境）
+chinesesimplified.WebView2Prompt=未检测到 Microsoft Edge WebView2 运行时（Win10 老版本需补装后才能显示界面）。%n%n是否仍继续安装？（omip 启动时也将再次尝试引导补装）
+chinesesimplified.DetectSameVersionMsg=已检测到同版本 omip %1 位于：%2%n已自动将安装路径修改为该位置（重新安装不会清除用户数据、已下载模型与运行环境）。
+chinesesimplified.DetectUpgradeMsg=已检测到 omip %1 位于：%2%n已自动将安装路径修改为该位置（覆盖安装不会清除用户数据、已下载模型与运行环境）。
+chinesesimplified.GpuPageTitle=硬件与下载源
+chinesesimplified.GpuPageDesc=向导已读取本机显卡与系统版本并自动预选 PyTorch 运行档位，您可以手动调整。
+chinesesimplified.GpuInfoDetected=检测到的显示适配器：%1。
+chinesesimplified.GpuInfoMissing=未能读取本机显卡信息，已默认推荐纯 CPU 版本，您也可以手动切换。
+chinesesimplified.GpuHintCu128=检测到 NVIDIA RTX 50 系列显卡，已预选 cu128（CUDA 12.8）。
+chinesesimplified.GpuHintCu124=检测到 NVIDIA GTX 10/16 或 RTX 20~40 系显卡，已预选 cu124（CUDA 12.4）。
+chinesesimplified.GpuHintRocm=检测到 Windows 11 + AMD RDNA 3/4 显卡，已预选 ROCm（实验性，失败将自动回退 CPU）。
+chinesesimplified.GpuHintRocmWin10=检测到 AMD RDNA 3/4 显卡，但当前为 Windows 10（ROCm 需 Win11），已安全预选纯 CPU。
+chinesesimplified.GpuHintXpu=检测到 Intel Arc / Core Ultra 显卡，已预选 Intel XPU（实验性，失败将自动回退 CPU）。
+chinesesimplified.GpuHintCpu=未匹配受支持的独显加速档位，已预选纯 CPU 通用模式（安装与运行均稳定可用）。
+chinesesimplified.GpuChoiceCaption=PyTorch 运行档位：
+chinesesimplified.RadioCu128=CUDA 12.8（NVIDIA RTX 50 系，Blackwell 及更新架构）
+chinesesimplified.RadioCu124=CUDA 12.4（NVIDIA GTX 10/16、RTX 20~40 系及 Quadro/TITAN）
+chinesesimplified.RadioRocm=AMD ROCm [实验性 Beta]（仅 Win11 + RX 7000/9000 / AI Max）
+chinesesimplified.RadioXpu=Intel XPU [实验性 Beta]（Intel Arc 独显 / Core Ultra 核显）
+chinesesimplified.RadioCpu=纯 CPU（通用保底，兼容 AMD RX 6000 及更早显卡 / 老集显 / 无独显）
+chinesesimplified.MirrorCaption=依赖下载源：
+chinesesimplified.RadioMirrorCn=国内加速镜像（推荐中国大陆用户，阿里云/清华 + 南京大学 PyTorch 源）
+chinesesimplified.RadioMirrorOfficial=官方源（pypi.org / download.pytorch.org）
+chinesesimplified.BottomHint=安装收尾时会弹出可见的控制台窗口，按上方选择下载并配置环境，请勿关闭该窗口。
+
+; ---------------------------------------------------------------------------
+; English (en)
+; ---------------------------------------------------------------------------
+english.RunSetupEnv=Configure runtime environment (download & install dependencies for selected GPU)
+english.RunUpgradeSync=Checking and incrementally syncing dependencies...
+english.RunAppNow=Launch omip now
+english.IconLaunchComment=Launch omip
+english.IconReconfigure=Switch GPU or Repair Environment
+english.IconReconfigureComment=Re-select GPU profile and repair or reinstall runtime dependencies
+english.IconUninstall=Uninstall omip
+english.IconUninstallComment=Uninstall omip
+english.OldVersionFallback=previous version
+english.SameVersionPrompt=omip %1 is already installed at:%n%2%n%nDo you want to reinstall?%n(Reinstalling updates program files only and preserves your user data, settings, downloaded models, and runtime environment.)
+english.WebView2Prompt=Microsoft Edge WebView2 Runtime was not detected (older Windows 10 builds require it to display the UI).%n%nContinue installation anyway? (omip will also prompt to install it on launch.)
+english.DetectSameVersionMsg=Detected existing omip %1 at: %2%nInstall path has been set to this folder (your user data, models, and runtime environment will be preserved).
+english.DetectUpgradeMsg=Detected existing omip %1 at: %2%nInstall path has been set to this folder (upgrading preserves your user data, models, and runtime environment).
+english.GpuPageTitle=Hardware & Download Source
+english.GpuPageDesc=The wizard detected your GPU and Windows version to pre-select a PyTorch profile. You may adjust it below.
+english.GpuInfoDetected=Detected display adapter(s): %1.
+english.GpuInfoMissing=Could not read GPU information; defaulted to CPU mode. You may switch manually below.
+english.GpuHintCu128=Detected NVIDIA RTX 50 series GPU; pre-selected cu128 (CUDA 12.8).
+english.GpuHintCu124=Detected NVIDIA GTX 10/16 or RTX 20–40 GPU; pre-selected cu124 (CUDA 12.4).
+english.GpuHintRocm=Detected Windows 11 + AMD RDNA 3/4 GPU; pre-selected ROCm (Beta, falls back to CPU on failure).
+english.GpuHintRocmWin10=Detected AMD RDNA 3/4 GPU on Windows 10 (ROCm requires Win11); safely pre-selected CPU mode.
+english.GpuHintXpu=Detected Intel Arc / Core Ultra GPU; pre-selected Intel XPU (Beta, falls back to CPU on failure).
+english.GpuHintCpu=No supported dedicated GPU profile matched; pre-selected universal CPU mode.
+english.GpuChoiceCaption=PyTorch Runtime Profile:
+english.RadioCu128=CUDA 12.8 (NVIDIA RTX 50 series, Blackwell and newer)
+english.RadioCu124=CUDA 12.4 (NVIDIA GTX 10/16, RTX 20–40 series, Quadro/TITAN)
+english.RadioRocm=AMD ROCm [Experimental Beta] (Win11 only + RX 7000/9000 / AI Max)
+english.RadioXpu=Intel XPU [Experimental Beta] (Intel Arc discrete / Core Ultra integrated)
+english.RadioCpu=CPU Only (Universal fallback for older AMD/Intel GPUs or integrated graphics)
+english.MirrorCaption=Dependency Download Source:
+english.RadioMirrorCn=China Mirrors (Aliyun/TUNA + NJU PyTorch wheels)
+english.RadioMirrorOfficial=Official Upstream (pypi.org / download.pytorch.org)
+english.BottomHint=A console window will open at the end of setup to download and configure Python dependencies. Please do not close it.
+
+; ---------------------------------------------------------------------------
+; 繁體中文 (zh-TW)
+; ---------------------------------------------------------------------------
+chinesetraditional.RunSetupEnv=設定執行環境（依所選顯示卡檔位下載並安裝相依套件）
+chinesetraditional.RunUpgradeSync=正在檢查並增量同步新增相依套件...
+chinesetraditional.RunAppNow=立即執行 omip
+chinesetraditional.IconLaunchComment=啟動 omip
+chinesetraditional.IconReconfigure=切換顯示卡或修復環境
+chinesetraditional.IconReconfigureComment=重新選擇顯示卡檔位並修復或補裝執行環境
+chinesetraditional.IconUninstall=解除安裝 omip
+chinesetraditional.IconUninstallComment=解除安裝 omip
+chinesetraditional.OldVersionFallback=舊版本
+chinesetraditional.SameVersionPrompt=已偵測到本機安裝了相同版本 omip %1（位於：%2）。%n%n確定要重新安裝嗎？%n（重新安裝僅覆蓋程式檔案，不會清除您的使用者資料、設定、已下載模型與加速環境）
+chinesetraditional.WebView2Prompt=未偵測到 Microsoft Edge WebView2 執行階段（Windows 10 舊版本需補裝後才能顯示介面）。%n%n仍要繼續安裝嗎？（omip 啟動時亦會再次引導補裝）
+chinesetraditional.DetectSameVersionMsg=已偵測到同版本 omip %1 位於：%2%n已自動將安裝路徑設為該位置（重新安裝不會清除使用者資料、模型與執行環境）。
+chinesetraditional.DetectUpgradeMsg=已偵測到 omip %1 位於：%2%n已自動將安裝路徑設為該位置（覆蓋安裝不會清除使用者資料、模型與執行環境）。
+chinesetraditional.GpuPageTitle=硬體與下載來源
+chinesetraditional.GpuPageDesc=精靈已讀取本機顯示卡與系統版本並自動預選 PyTorch 執行檔位，您可手動調整。
+chinesetraditional.GpuInfoDetected=偵測到的顯示卡：%1。
+chinesetraditional.GpuInfoMissing=未能讀取本機顯示卡資訊，已預設純 CPU 模式，您亦可手動切換。
+chinesetraditional.GpuHintCu128=偵測到 NVIDIA RTX 50 系列顯示卡，已預選 cu128（CUDA 12.8）。
+chinesetraditional.GpuHintCu124=偵測到 NVIDIA GTX 10/16 或 RTX 20~40 系列顯示卡，已預選 cu124（CUDA 12.4）。
+chinesetraditional.GpuHintRocm=偵測到 Windows 11 + AMD RDNA 3/4 顯示卡，已預選 ROCm（實驗性 Beta，失敗將自動退回 CPU）。
+chinesetraditional.GpuHintRocmWin10=偵測到 AMD RDNA 3/4 顯示卡，但目前為 Windows 10（ROCm 僅支援 Win11），已安全預選純 CPU。
+chinesetraditional.GpuHintXpu=偵測到 Intel Arc / Core Ultra 顯示卡，已預選 Intel XPU（實驗性 Beta，失敗將自動退回 CPU）。
+chinesetraditional.GpuHintCpu=未符合受支援的獨顯加速檔位，已預選純 CPU 通用模式。
+chinesetraditional.GpuChoiceCaption=PyTorch 執行檔位：
+chinesetraditional.RadioCu128=CUDA 12.8（NVIDIA RTX 50 系列，Blackwell 及更新架構）
+chinesetraditional.RadioCu124=CUDA 12.4（NVIDIA GTX 10/16、RTX 20~40 系列與 Quadro/TITAN）
+chinesetraditional.RadioRocm=AMD ROCm [實驗性 Beta]（僅限 Win11 + RX 7000/9000 / AI Max）
+chinesetraditional.RadioXpu=Intel XPU [實驗性 Beta]（Intel Arc 獨顯 / Core Ultra 內顯）
+chinesetraditional.RadioCpu=純 CPU（通用保底，相容 AMD RX 6000 及更早顯示卡 / 老內顯 / 無獨顯）
+chinesetraditional.MirrorCaption=套件下載來源：
+chinesetraditional.RadioMirrorCn=中國大陸加速鏡像（阿里雲 / 清華 + 南京大學 PyTorch Wheels）
+chinesetraditional.RadioMirrorOfficial=官方來源（pypi.org / download.pytorch.org，海外推薦）
+chinesetraditional.BottomHint=安裝最後階段會開啟主控台視窗以下載並設定環境，請勿關閉該視窗。
+
+; ---------------------------------------------------------------------------
+; 日本語 (ja)
+; ---------------------------------------------------------------------------
+japanese.RunSetupEnv=実行環境を構成（選択した GPU プロファイルに合わせて依存関係をインストール）
+japanese.RunUpgradeSync=追加の依存関係を確認して同期しています...
+japanese.RunAppNow=今すぐ omip を起動
+japanese.IconLaunchComment=omip を起動
+japanese.IconReconfigure=GPU 切替・環境修復
+japanese.IconReconfigureComment=GPU プロファイルを再選択し、Python 実行環境を修復します
+japanese.IconUninstall=omip をアンインストール
+japanese.IconUninstallComment=omip をアンインストール
+japanese.OldVersionFallback=旧バージョン
+japanese.SameVersionPrompt=同じバージョンの omip %1 が既に次の場所へインストールされています：%n%2%n%n再インストールしますか？%n（再インストールではプログラム本体のみ上書きされ、ユーザーデータ・設定・ダウンロード済みモデル・実行環境は保持されます）
+japanese.WebView2Prompt=Microsoft Edge WebView2 ランタイムが検出されませんでした（古い Windows 10 では UI 表示に必要です）。%n%nこのままインストールを続行しますか？（起動時にも導入案内が表示されます）
+japanese.DetectSameVersionMsg=同一バージョンの omip %1 を検出しました：%2%nインストール先を自動で合わせました（データ・モデル・環境は保持されます）。
+japanese.DetectUpgradeMsg=既存の omip %1 を検出しました：%2%n上書き更新先として自動設定しました（データ・モデル・環境は保持されます）。
+japanese.GpuPageTitle=ハードウェアとダウンロード元
+japanese.GpuPageDesc=GPU と Windows バージョンを自動検出し、推奨の PyTorch プロファイルを選択しました。必要に応じて変更できます。
+japanese.GpuInfoDetected=検出されたディスプレイ アダプター：%1
+japanese.GpuInfoMissing=GPU 情報を取得できなかったため CPU モードを仮選択しました。手動で変更できます。
+japanese.GpuHintCu128=NVIDIA RTX 50 シリーズを検出したため cu128（CUDA 12.8）を選択しました。
+japanese.GpuHintCu124=NVIDIA GTX 10/16 または RTX 20〜40 シリーズを検出したため cu124（CUDA 12.4）を選択しました。
+japanese.GpuHintRocm=Windows 11 + AMD RDNA 3/4 GPU を検出したため ROCm（実験的 Beta・失敗時は CPU へ自動フォールバック）を選択しました。
+japanese.GpuHintRocmWin10=AMD RDNA 3/4 GPU を検出しましたが Windows 10 環境のため（ROCm は Win11 必須）、安全のため CPU を選択しました。
+japanese.GpuHintXpu=Intel Arc / Core Ultra GPU を検出したため Intel XPU（実験的 Beta・失敗時は CPU へ自動フォールバック）を選択しました。
+japanese.GpuHintCpu=対応する GPU アクセラレーションが見つからないため、汎用 CPU モードを選択しました。
+japanese.GpuChoiceCaption=PyTorch 実行プロファイル：
+japanese.RadioCu128=CUDA 12.8（NVIDIA RTX 50 シリーズ・Blackwell 以降）
+japanese.RadioCu124=CUDA 12.4（NVIDIA GTX 10/16・RTX 20〜40 シリーズ・Quadro/TITAN）
+japanese.RadioRocm=AMD ROCm [実験的 Beta]（Win11 専用・RX 7000/9000 / AI Max）
+japanese.RadioXpu=Intel XPU [実験的 Beta]（Intel Arc / Core Ultra GPU）
+japanese.RadioCpu=CPU のみ（汎用モード・旧 AMD/Intel GPU や内蔵 GPU 向け）
+japanese.MirrorCaption=ダウンロード ミラー：
+japanese.RadioMirrorCn=中国本土ミラー（Aliyun / TUNA + 南京大学 PyTorch Wheels）
+japanese.RadioMirrorOfficial=公式ソース（pypi.org / download.pytorch.org・推奨）
+japanese.BottomHint=インストールの最後にコンソール ウィンドウが開き、必要なライブラリを自動導入します。閉じずにお待ちください。
+
+; ---------------------------------------------------------------------------
+; Русский (ru)
+; ---------------------------------------------------------------------------
+russian.RunSetupEnv=Настроить среду (скачать и установить зависимости для выбранного GPU)
+russian.RunUpgradeSync=Проверка и синхронизация зависимостей...
+russian.RunAppNow=Запустить omip сейчас
+russian.IconLaunchComment=Запустить omip
+russian.IconReconfigure=Сменить GPU или восстановить среду
+russian.IconReconfigureComment=Выбрать профиль GPU заново и восстановить зависимости Python
+russian.IconUninstall=Удалить omip
+russian.IconUninstallComment=Удалить omip
+russian.OldVersionFallback=предыдущая версия
+russian.SameVersionPrompt=Версия omip %1 уже установлена в:%n%2%n%nПереустановить?%n(Переустановка заменит только файлы программы и сохранит ваши настройки, модели и среду Python.)
+russian.WebView2Prompt=Среда Microsoft Edge WebView2 Runtime не найдена (требуется для интерфейса на старых версиях Windows 10).%n%nПродолжить установку? (omip также предложит установить её при запуске.)
+russian.DetectSameVersionMsg=Найдена та же версия omip %1 в: %2%nПуть установки выбран автоматически (данные, модели и среда сохраняются).
+russian.DetectUpgradeMsg=Найдена версия omip %1 в: %2%nПуть обновления выбран автоматически (данные, модели и среда сохраняются).
+russian.GpuPageTitle=Оборудование и источник загрузки
+russian.GpuPageDesc=Мастер определил видеокарту и версию Windows и выбрал профиль PyTorch. При необходимости измените выбор.
+russian.GpuInfoDetected=Обнаруженные видеоадаптеры: %1.
+russian.GpuInfoMissing=Не удалось определить GPU; выбран режим CPU. Вы можете изменить профиль вручную.
+russian.GpuHintCu128=Обнаружена NVIDIA RTX 50; выбран профиль cu128 (CUDA 12.8).
+russian.GpuHintCu124=Обнаружена NVIDIA GTX 10/16 или RTX 20–40; выбран профиль cu124 (CUDA 12.4).
+russian.GpuHintRocm=Обнаружена Windows 11 + AMD RDNA 3/4; выбран ROCm (Beta, при сбое переключится на CPU).
+russian.GpuHintRocmWin10=Обнаружена AMD RDNA 3/4 на Windows 10 (ROCm требует Win11); безопасно выбран режим CPU.
+russian.GpuHintXpu=Обнаружена Intel Arc / Core Ultra; выбран Intel XPU (Beta, при сбое переключится на CPU).
+russian.GpuHintCpu=Подходящий дискретный GPU не найден; выбран универсальный режим CPU.
+russian.GpuChoiceCaption=Профиль PyTorch:
+russian.RadioCu128=CUDA 12.8 (NVIDIA RTX 50, архитектура Blackwell и новее)
+russian.RadioCu124=CUDA 12.4 (NVIDIA GTX 10/16, RTX 20–40, Quadro/TITAN)
+russian.RadioRocm=AMD ROCm [Beta] (только Win11 + RX 7000/9000 / AI Max)
+russian.RadioXpu=Intel XPU [Beta] (дискретная Intel Arc / встройка Core Ultra)
+russian.RadioCpu=Только CPU (универсальный режим для старых AMD/Intel и систем без dGPU)
+russian.MirrorCaption=Источник пакетов:
+russian.RadioMirrorCn=Зеркала Китая (Aliyun / TUNA + NJU PyTorch)
+russian.RadioMirrorOfficial=Официальный источник (pypi.org / download.pytorch.org)
+russian.BottomHint=В конце установки откроется окно консоли для настройки среды Python. Не закрывайте его до завершения.
 
 [Files]
-; Tauri 2 原生宿主程序（WebView2 + Job Object + 三锁保护，替代旧版 launcher.cs）
+; Tauri 2 原生宿主程序（WebView2 + Job Object + 三锁保护）
 Source: "{#StageDir}\omip.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; 启动脚本与许可合规文件（不附带面向开发者的 README.md）
@@ -84,6 +257,9 @@ Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; 内置独立 uv（用于离线创建 .venv 与增量安装，缺失时由 setup.ps1 回退系统 uv）
 Source: "{#StageDir}\bin\uv.exe"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+; 可选 MuScriptor GGUF 原生 Sidecar 与适配桥（存在时随包安装）
+Source: "{#StageDir}\bin\omip-muscriptor-gguf.exe"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\native\muscriptor-gguf-sidecar\omip_sidecar_bridge.py"; DestDir: "{app}\native\muscriptor-gguf-sidecar"; Flags: ignoreversion skipifsourcedoesntexist
 ; 环境自检与安装脚本
 Source: "{#StageDir}\bootstrap\*"; DestDir: "{app}\bootstrap"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "*.pyc;*.pyo"
 ; 程序源码与资源：严格排除旧 PySide6 GUI、__pycache__、模型权重、开发用音色库
@@ -91,17 +267,17 @@ Source: "{#StageDir}\src\*"; DestDir: "{app}\src"; Flags: recursesubdirs createa
 
 [Icons]
 ; 桌面图标
-Name: "{userdesktop}\omip"; Filename: "{app}\omip.exe"; WorkingDir: "{app}"; Comment: "启动 omip"
+Name: "{userdesktop}\omip"; Filename: "{app}\omip.exe"; WorkingDir: "{app}"; Comment: "{cm:IconLaunchComment}"
 ; 开始菜单
-Name: "{group}\omip"; Filename: "{app}\omip.exe"; WorkingDir: "{app}"; Comment: "启动 omip"
-Name: "{group}\切换显卡或修复环境"; Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -Reconfigure"; WorkingDir: "{app}"; Comment: "重新选择显卡档位并修复/补装运行环境"
-Name: "{group}\卸载 omip"; Filename: "{uninstallexe}"; Comment: "卸载 omip"
+Name: "{group}\omip"; Filename: "{app}\omip.exe"; WorkingDir: "{app}"; Comment: "{cm:IconLaunchComment}"
+Name: "{group}\{cm:IconReconfigure}"; Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -Reconfigure -Lang {code:GetLangCode}"; WorkingDir: "{app}"; Comment: "{cm:IconReconfigureComment}"
+Name: "{group}\{cm:IconUninstall}"; Filename: "{uninstallexe}"; Comment: "{cm:IconUninstallComment}"
 
 [Run]
 ; 1. 首次全新安装：按向导选择配置全新 .venv 运行环境
-Filename: "{cmd}"; Parameters: "/c powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -GpuProfile {code:GetGpuProfile} -Mirror {code:GetMirror} -InstallOnly"; Description: "{cm:RunSetupEnv}"; StatusMsg: "{cm:RunSetupEnv}"; Flags: waituntilterminated skipifsilent; Check: IsFreshInstall
+Filename: "{cmd}"; Parameters: "/c powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File ""{app}\bootstrap\setup.ps1"" -GpuProfile {code:GetGpuProfile} -Mirror {code:GetMirror} -Lang {code:GetLangCode} -InstallOnly"; Description: "{cm:RunSetupEnv}"; StatusMsg: "{cm:RunSetupEnv}"; Flags: waituntilterminated skipifsilent; Check: IsFreshInstall
 ; 2. 无损覆盖安装 / 静默更新（/UPDATE=1）：保留已有 .venv 与 PyTorch，先跑 check_env.py --quiet，仅缺新增包时增量补装；若断网失败下次启动 omip.exe 自动续跑
-Filename: "{cmd}"; Parameters: "/c """"{app}\.venv\Scripts\python.exe"""" """"{app}\bootstrap\check_env.py"""" --quiet || powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File """"{app}\bootstrap\setup.ps1"""" -IncrementalUpdate -InstallOnly"; StatusMsg: "正在检查并增量同步新增依赖..."; Flags: waituntilterminated runhidden; Check: IsUpgradeInstall
+Filename: "{cmd}"; Parameters: "/c """"{app}\.venv\Scripts\python.exe"""" """"{app}\bootstrap\check_env.py"""" --quiet || powershell.exe -NoLogo -ExecutionPolicy Bypass -NoProfile -File """"{app}\bootstrap\setup.ps1"""" -IncrementalUpdate -Lang {code:GetLangCode} -InstallOnly"; StatusMsg: "{cm:RunUpgradeSync}"; Flags: waituntilterminated runhidden; Check: IsUpgradeInstall
 ; 3. 常规图形安装完成后默认勾选“立即运行”
 Filename: "{app}\omip.exe"; Description: "{cm:RunAppNow}"; Flags: postinstall nowait skipifsilent
 ; 4. 软件内一键静默更新（/SILENT /UPDATE=1）收尾自动重拉新版 omip.exe（沙盒验收可通过 /SKIPRELAUNCH=1 跳过拉窗）
@@ -117,19 +293,12 @@ Type: filesandordirs; Name: "{app}\.user_data"
 Type: filesandordirs; Name: "{app}\__pycache__"
 Type: filesandordirs; Name: "{app}\bootstrap"
 Type: filesandordirs; Name: "{app}\src"
-; 任务队列与可再生的中间音频缓存（分离分轨、试听渲染 WAV）随卸载一并清理；
-; output 目录本身仅在为空时删除，若用户导出的 MIDI 作品仍在其中则保留，避免误删。
 Type: filesandordirs; Name: "{app}\tasks"
 Type: filesandordirs; Name: "{app}\output\stems"
 Type: files; Name: "{app}\output\*_preview*.wav"
 Type: dirifempty; Name: "{app}\output"
-; 上述目录清空后再删空壳目录本身；目录非空则保留，避免误删用户放进来的文件
 Type: dirifempty; Name: "{app}"
-; 清理 setup.ps1 探针在系统临时目录留下的目录
 Type: filesandordirs; Name: "{%TEMP|{localappdata}\Temp}\MIDI AI Studio"
-; 说明：本安装包通过 {app}\.venv\Scripts\pythonw.exe 运行（非 PyInstaller frozen），
-; 缓存、日志、已下载的模型权重（.cache\models）及用户设置（.user_data）均位于 {app} 内，
-; 卸载时一并彻底清空，不留残留；用户导出的 MIDI 作品若仍在 {app}\output 中则予以保留。
 
 [Code]
 var
@@ -143,6 +312,8 @@ var
   BottomHint: TNewStaticText;
   rCu128: TNewRadioButton;
   rCu124: TNewRadioButton;
+  rRocm: TNewRadioButton;
+  rXpu: TNewRadioButton;
   rCpu: TNewRadioButton;
   rCn: TNewRadioButton;
   rOfficial: TNewRadioButton;
@@ -151,6 +322,31 @@ var
   DetectedVersion: string;
   IsSameVersionInstall: Boolean;
   DirDetectNotice: TNewStaticText;
+
+function GetLangCode(const Param: string): string;
+var
+  LangName: string;
+begin
+  LangName := LowerCase(ActiveLanguage);
+  if LangName = 'english' then
+    Result := 'en'
+  else if LangName = 'chinesetraditional' then
+    Result := 'zh-TW'
+  else if LangName = 'japanese' then
+    Result := 'ja'
+  else if LangName = 'russian' then
+    Result := 'ru'
+  else
+    Result := 'zh-CN';
+end;
+
+function IsWindows11OrLater: Boolean;
+var
+  Ver: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Ver);
+  Result := (Ver.Major > 10) or ((Ver.Major = 10) and (Ver.Build >= 22000));
+end;
 
 function IsUpgradeInstall: Boolean;
 begin
@@ -195,7 +391,7 @@ var
 begin
   V := Trim(Ver);
   if V = '' then
-    Result := '旧版本'
+    Result := CustomMessage('OldVersionFallback')
   else if (Pos('v', V) = 1) or (Pos('V', V) = 1) then
     Result := V
   else
@@ -324,7 +520,7 @@ begin
 
   if IsSameVersionInstall and (not WizardSilent) and (not IsSilentUpdate) and (not HasExplicitDirParam) then
   begin
-    if MsgBox('已检测到本机已安装相同版本 omip ' + FormatVersionLabel(DetectedVersion) + '（位于：' + DetectedDir + '）。'#13#10#13#10'是否重新安装？'#13#10'（重新安装仅覆盖程序文件，不会清除您的用户数据、设置、已下载模型与 CUDA 运行环境）', mbConfirmation, MB_YESNO) = IDNO then
+    if MsgBox(FmtMessage(CustomMessage('SameVersionPrompt'), [FormatVersionLabel(DetectedVersion), DetectedDir]), mbConfirmation, MB_YESNO) = IDNO then
     begin
       Result := False;
       Exit;
@@ -333,7 +529,7 @@ begin
 
   if (not IsWebView2Installed) and (not WizardSilent) then
   begin
-    if MsgBox('未检测到 Microsoft Edge WebView2 运行时（Win10 老版本需补装后才能显示 Tauri 界面）。'#13#10#13#10'是否仍继续安装？（omip 启动时也将再次尝试引导补装）', mbConfirmation, MB_YESNO) = IDNO then
+    if MsgBox(CustomMessage('WebView2Prompt'), mbConfirmation, MB_YESNO) = IDNO then
       Result := False;
   end;
 end;
@@ -366,7 +562,6 @@ begin
       begin
         if Result <> '' then
           Result := Result + ' / ';
-        // Pascal Script 无 VarToStr：Variant 字符串直接拼接即可（已判空）。
         Result := Result + Item.Name;
       end;
     end;
@@ -375,9 +570,24 @@ begin
   end;
 end;
 
-// --- 依据显卡名称判定档位 -------------------------------------------------
-// RTX 50 系 -> cu128；其他 NVIDIA（GTX 10/16、RTX 20~40、Quadro/TITAN）-> cu124；
-// AMD / Intel / 未识别 -> cpu。
+function HasRocmCapableAmd(const Names: string): Boolean;
+var
+  U: string;
+begin
+  U := UpperCase(Names);
+  Result :=
+    (Pos('RX 7', U) > 0) or (Pos('RX7', U) > 0) or
+    (Pos('RX 9', U) > 0) or (Pos('RX9', U) > 0) or
+    (Pos('RADEON PRO W7', U) > 0) or
+    (Pos('AI MAX', U) > 0) or
+    (Pos('RADEON 890M', U) > 0) or (Pos('RADEON 880M', U) > 0) or
+    (Pos('RADEON 8050S', U) > 0) or (Pos('RADEON 8060S', U) > 0);
+end;
+
+// --- 依据显卡名称与 Windows 版本判定档位 ----------------------------------
+// RTX 50 系 -> cu128；其他 NVIDIA -> cu124；
+// Win11 (Build >= 22000) + AMD RX 7000/9000 -> rocm；Win10 下安全回退 cpu；
+// Intel Arc/Core Ultra -> xpu；其余 -> cpu。
 function DetectProfile(const Names: string): string;
 var
   U: string;
@@ -389,7 +599,18 @@ begin
   else if (Pos('NVIDIA', U) > 0) or (Pos('GEFORCE', U) > 0)
        or (Pos('QUADRO', U) > 0) or (Pos('TITAN', U) > 0)
        or (Pos('GTX', U) > 0) or (Pos('RTX', U) > 0) then
-    Result := 'cu124';
+    Result := 'cu124'
+  else if HasRocmCapableAmd(Names) then
+  begin
+    if IsWindows11OrLater then
+      Result := 'rocm'
+    else
+      Result := 'cpu';
+  end
+  else if (Pos('INTEL', U) > 0) and
+          ((Pos('ARC', U) > 0) or
+           ((Pos('GRAPHICS', U) > 0) and (Pos('UHD', U) = 0) and (Pos('HD GRAPHICS', U) = 0))) then
+    Result := 'xpu';
 end;
 
 function GetGpuProfile(const Param: string): string;
@@ -398,6 +619,10 @@ begin
     Result := 'cu128'
   else if rCu124.Checked then
     Result := 'cu124'
+  else if rRocm.Checked then
+    Result := 'rocm'
+  else if rXpu.Checked then
+    Result := 'xpu'
   else
     Result := 'cpu';
 end;
@@ -410,11 +635,6 @@ begin
     Result := 'cn';
 end;
 
-// --- 自定义向导页 ---------------------------------------------------------
-// 关键：两组单选必须放进各自独立的容器（TPanel）。Inno 的 TNewRadioButton
-// 只在同一个父容器内互斥——原先 5 个单选全部直接挂在 GpuPage.Surface 上，
-// 于是勾选「国内镜像」会把预选的 CUDA 档位顶掉。容器隔离后两组互不干扰，
-// 进入页面时「CUDA 12.8」与「国内加速镜像」可以同时处于选中状态。
 procedure InitializeWizard();
 var
   Names: string;
@@ -426,6 +646,7 @@ var
   W: Integer;
   RadioH: Integer;
   LabelH: Integer;
+  PreferCnMirror: Boolean;
 begin
   if not HasExplicitDirParam then
   begin
@@ -433,9 +654,9 @@ begin
     begin
       WizardForm.DirEdit.Text := DetectedDir;
       if IsSameVersionInstall then
-        DetectMsg := '已检测到同版本 omip ' + FormatVersionLabel(DetectedVersion) + ' 位于：' + DetectedDir + #13#10'已自动将安装路径修改为该位置（重新安装不会清除您的用户数据、已下载模型与 CUDA 环境）。'
+        DetectMsg := FmtMessage(CustomMessage('DetectSameVersionMsg'), [FormatVersionLabel(DetectedVersion), DetectedDir])
       else
-        DetectMsg := '已检测到 omip ' + FormatVersionLabel(DetectedVersion) + ' 位于：' + DetectedDir + #13#10'已自动将安装路径修改为该位置（覆盖安装不会清除您的用户数据、已下载模型与 CUDA 环境）。';
+        DetectMsg := FmtMessage(CustomMessage('DetectUpgradeMsg'), [FormatVersionLabel(DetectedVersion), DetectedDir]);
 
       WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 + DetectMsg;
 
@@ -464,21 +685,20 @@ begin
   Names := GetVideoControllerNames();
   Profile := DetectProfile(Names);
 
-  GpuPage := CreateCustomPage(wpSelectDir, ExpandConstant('{cm:GpuPageTitle}'), ExpandConstant('{cm:GpuPageDesc}'));
+  GpuPage := CreateCustomPage(wpSelectDir, CustomMessage('GpuPageTitle'), CustomMessage('GpuPageDesc'));
   W := GpuPage.Surface.Width;
-  // 高 DPI 下按缩放后的像素给足控件高度，避免顶部重叠与底部文字被裁切
   RadioH := ScaleY(24);
   LabelH := ScaleY(20);
 
   if Names <> '' then
-    Info := '检测到的显示适配器：' + Names + '。'
+    Info := FmtMessage(CustomMessage('GpuInfoDetected'), [Names])
   else
-    Info := '未能通过 WMI 读取显卡信息，已默认推荐纯 CPU 版本，您也可以手动切换。';
+    Info := CustomMessage('GpuInfoMissing');
 
   GpuInfoLabel := TNewStaticText.Create(GpuPage);
   GpuInfoLabel.Parent := GpuPage.Surface;
   GpuInfoLabel.Left := ScaleX(12);
-  GpuInfoLabel.Top := ScaleY(10);
+  GpuInfoLabel.Top := ScaleY(8);
   GpuInfoLabel.Width := W - ScaleX(24);
   GpuInfoLabel.Height := ScaleY(30);
   GpuInfoLabel.Caption := Info;
@@ -487,106 +707,151 @@ begin
   GpuSubLabel := TNewStaticText.Create(GpuPage);
   GpuSubLabel.Parent := GpuPage.Surface;
   GpuSubLabel.Left := ScaleX(12);
-  GpuSubLabel.Top := ScaleY(44);
+  GpuSubLabel.Top := ScaleY(40);
   GpuSubLabel.Width := W - ScaleX(24);
-  GpuSubLabel.Height := ScaleY(24);
+  GpuSubLabel.Height := ScaleY(28);
   GpuSubLabel.WordWrap := True;
   if Profile = 'cu128' then
-    GpuSubLabel.Caption := '检测到 NVIDIA RTX 50 系列显卡，已预选 cu128（CUDA 12.8）。'
+    GpuSubLabel.Caption := CustomMessage('GpuHintCu128')
   else if Profile = 'cu124' then
-    GpuSubLabel.Caption := '检测到 NVIDIA GTX 10/16 或 RTX 20~40 系显卡，已预选 cu124（CUDA 12.4，兼容 sm_61）。'
+    GpuSubLabel.Caption := CustomMessage('GpuHintCu124')
+  else if Profile = 'rocm' then
+    GpuSubLabel.Caption := CustomMessage('GpuHintRocm')
+  else if Profile = 'xpu' then
+    GpuSubLabel.Caption := CustomMessage('GpuHintXpu')
+  else if HasRocmCapableAmd(Names) and (not IsWindows11OrLater) then
+    GpuSubLabel.Caption := CustomMessage('GpuHintRocmWin10')
   else
-    GpuSubLabel.Caption := '未识别到受支持的 NVIDIA 独显，已预选纯 CPU 版本；若装有 NVIDIA 独显可手动切换。';
+    GpuSubLabel.Caption := CustomMessage('GpuHintCpu');
 
-  // ---- 容器 1：PyTorch 运行档位（3 个单选，组内互斥） ----
+  // ---- 容器 1：PyTorch 运行档位（5 个单选，组内互斥） ----
   GpuPanel := TPanel.Create(GpuPage);
   GpuPanel.Parent := GpuPage.Surface;
   GpuPanel.Left := ScaleX(12);
-  GpuPanel.Top := ScaleY(72);
+  GpuPanel.Top := ScaleY(70);
   GpuPanel.Width := W - ScaleX(24);
-  GpuPanel.Height := ScaleY(122);
+  GpuPanel.Height := ScaleY(162);
   GpuPanel.BevelOuter := bvNone;
   GpuPanel.Caption := '';
 
   GpuChoiceLabel := TNewStaticText.Create(GpuPage);
   GpuChoiceLabel.Parent := GpuPanel;
   GpuChoiceLabel.Left := ScaleX(10);
-  GpuChoiceLabel.Top := ScaleY(8);
+  GpuChoiceLabel.Top := ScaleY(4);
   GpuChoiceLabel.Width := GpuPanel.Width - ScaleX(20);
   GpuChoiceLabel.Height := LabelH;
-  GpuChoiceLabel.Caption := ExpandConstant('{cm:GpuChoiceCaption}');
+  GpuChoiceLabel.Caption := CustomMessage('GpuChoiceCaption');
   GpuChoiceLabel.Font.Style := [fsBold];
 
   rCu128 := TNewRadioButton.Create(GpuPage);
   rCu128.Parent := GpuPanel;
   rCu128.Left := ScaleX(22);
-  rCu128.Top := ScaleY(32);
+  rCu128.Top := ScaleY(26);
   rCu128.Width := GpuPanel.Width - ScaleX(44);
   rCu128.Height := RadioH;
-  rCu128.Caption := 'CUDA 12.8（GeForce RTX 50 系，Blackwell 及更新架构）';
+  rCu128.Caption := CustomMessage('RadioCu128');
   rCu128.Checked := Profile = 'cu128';
 
   rCu124 := TNewRadioButton.Create(GpuPage);
   rCu124.Parent := GpuPanel;
   rCu124.Left := ScaleX(22);
-  rCu124.Top := ScaleY(58);
+  rCu124.Top := ScaleY(50);
   rCu124.Width := GpuPanel.Width - ScaleX(44);
   rCu124.Height := RadioH;
-  rCu124.Caption := 'CUDA 12.4（GeForce GTX 10/16、RTX 20~40 系及 Quadro/TITAN，兼容 Pascal）';
+  rCu124.Caption := CustomMessage('RadioCu124');
   rCu124.Checked := Profile = 'cu124';
+
+  rRocm := TNewRadioButton.Create(GpuPage);
+  rRocm.Parent := GpuPanel;
+  rRocm.Left := ScaleX(22);
+  rRocm.Top := ScaleY(74);
+  rRocm.Width := GpuPanel.Width - ScaleX(44);
+  rRocm.Height := RadioH;
+  rRocm.Caption := CustomMessage('RadioRocm');
+  rRocm.Checked := Profile = 'rocm';
+
+  rXpu := TNewRadioButton.Create(GpuPage);
+  rXpu.Parent := GpuPanel;
+  rXpu.Left := ScaleX(22);
+  rXpu.Top := ScaleY(98);
+  rXpu.Width := GpuPanel.Width - ScaleX(44);
+  rXpu.Height := RadioH;
+  rXpu.Caption := CustomMessage('RadioXpu');
+  rXpu.Checked := Profile = 'xpu';
 
   rCpu := TNewRadioButton.Create(GpuPage);
   rCpu.Parent := GpuPanel;
   rCpu.Left := ScaleX(22);
-  rCpu.Top := ScaleY(84);
+  rCpu.Top := ScaleY(122);
   rCpu.Width := GpuPanel.Width - ScaleX(44);
   rCpu.Height := RadioH;
-  rCpu.Caption := '纯 CPU（AMD / Intel 核显 / 无独显，兼容性最好）';
+  rCpu.Caption := CustomMessage('RadioCpu');
   rCpu.Checked := Profile = 'cpu';
 
   // ---- 容器 2：依赖下载源（2 个单选，组内互斥，与容器 1 完全隔离） ----
   MirrorPanel := TPanel.Create(GpuPage);
   MirrorPanel.Parent := GpuPage.Surface;
   MirrorPanel.Left := ScaleX(12);
-  MirrorPanel.Top := ScaleY(202);
+  MirrorPanel.Top := ScaleY(234);
   MirrorPanel.Width := W - ScaleX(24);
-  MirrorPanel.Height := ScaleY(92);
+  MirrorPanel.Height := ScaleY(84);
   MirrorPanel.BevelOuter := bvNone;
   MirrorPanel.Caption := '';
 
   MirrorLabel := TNewStaticText.Create(GpuPage);
   MirrorLabel.Parent := MirrorPanel;
   MirrorLabel.Left := ScaleX(10);
-  MirrorLabel.Top := ScaleY(8);
+  MirrorLabel.Top := ScaleY(6);
   MirrorLabel.Width := MirrorPanel.Width - ScaleX(20);
   MirrorLabel.Height := LabelH;
-  MirrorLabel.Caption := ExpandConstant('{cm:MirrorCaption}');
+  MirrorLabel.Caption := CustomMessage('MirrorCaption');
   MirrorLabel.Font.Style := [fsBold];
+
+  PreferCnMirror := (LowerCase(ActiveLanguage) = 'chinesesimplified');
 
   rCn := TNewRadioButton.Create(GpuPage);
   rCn.Parent := MirrorPanel;
   rCn.Left := ScaleX(22);
-  rCn.Top := ScaleY(32);
+  rCn.Top := ScaleY(28);
   rCn.Width := MirrorPanel.Width - ScaleX(44);
   rCn.Height := RadioH;
-  rCn.Caption := '国内加速镜像（推荐，阿里云/清华多源容灾 + 南京大学 PyTorch Wheels）';
-  rCn.Checked := True;
+  rCn.Caption := CustomMessage('RadioMirrorCn');
+  rCn.Checked := PreferCnMirror;
 
   rOfficial := TNewRadioButton.Create(GpuPage);
   rOfficial.Parent := MirrorPanel;
   rOfficial.Left := ScaleX(22);
-  rOfficial.Top := ScaleY(58);
+  rOfficial.Top := ScaleY(54);
   rOfficial.Width := MirrorPanel.Width - ScaleX(44);
   rOfficial.Height := RadioH;
-  rOfficial.Caption := '官方源（pypi.org / download.pytorch.org）';
+  rOfficial.Caption := CustomMessage('RadioMirrorOfficial');
+  rOfficial.Checked := not PreferCnMirror;
 
-  // 底部提示：收尾阶段会弹出可见控制台窗口，避免用户误以为卡死
   BottomHint := TNewStaticText.Create(GpuPage);
   BottomHint.Parent := GpuPage.Surface;
   BottomHint.Left := ScaleX(12);
-  BottomHint.Top := ScaleY(300);
+  BottomHint.Top := ScaleY(322);
   BottomHint.Width := W - ScaleX(24);
-  BottomHint.Height := ScaleY(20);
+  BottomHint.Height := ScaleY(28);
   BottomHint.WordWrap := True;
-  BottomHint.Caption := '安装收尾时会弹出可见的控制台窗口，按上方选择自动下载并安装匹配的运行环境，请勿关闭该窗口。';
+  BottomHint.Caption := CustomMessage('BottomHint');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  UserDataDir: string;
+  SettingsPath: string;
+begin
+  // 仅在全新交互式安装、且目标目录尚无 settings.json 时写入用户选择的向导语言；
+  // 静默更新/重装绝不改动用户已有设置文件。
+  if (CurStep = ssPostInstall) and (not WizardSilent) and (not IsSilentUpdate) and (not IsUpgradeInstall) then
+  begin
+    UserDataDir := ExpandConstant('{app}\.user_data');
+    SettingsPath := UserDataDir + '\settings.json';
+    if not FileExists(SettingsPath) then
+    begin
+      ForceDirectories(UserDataDir);
+      SaveStringToFile(SettingsPath, '{"language": "' + GetLangCode('') + '"}' + #13#10, False);
+    end;
+  end;
 end;

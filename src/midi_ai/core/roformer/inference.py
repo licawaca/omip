@@ -13,8 +13,9 @@ import torch
 from ...config import safe_load_roformer_yaml, torch_zip_integrity
 from ...exceptions import ModelLoadError, SeparationError, TaskCancelled
 from ...logging_setup import get_logger
-from ..gpu import empty_cache, is_oom_error
+from ..gpu import empty_cache, gpu_autocast, gpu_bf16_supported, gpu_stats, is_gpu_device, is_oom_error
 from .bs_roformer import BSRoformer, build_bs_roformer_from_config
+from .mel_band_roformer import MelBandRoformer, build_mel_band_roformer_from_config
 
 log = get_logger("roformer")
 
@@ -24,13 +25,16 @@ CancelCb = Callable[[], bool]
 
 @dataclass
 class RoformerBundle:
-    model: BSRoformer
+    model: BSRoformer | MelBandRoformer
     config: dict[str, Any]
     instruments: list[str]
     sample_rate: int
     chunk_size: int
     num_overlap: int
     device: str
+    emit_residual_instrumental: bool = False
+    residual_instrument: str | None = None
+    arch: str = "bs_roformer"
 
 
 def _normalize_instrument_name(name: str) -> str:
@@ -45,6 +49,16 @@ def _normalize_instrument_name(name: str) -> str:
         "piano": "piano",
         "other": "other",
         "instrumental": "instrumental",
+        "instrument": "instrumental",
+        "instrum": "instrumental",
+        "inst": "instrumental",
+        "accompaniment": "instrumental",
+        "music": "instrumental",
+        "noreverb": "noreverb",
+        "no_reverb": "noreverb",
+        "dry": "noreverb",
+        "reverb": "reverb",
+        "wet": "reverb",
     }
     return aliases.get(low, low)
 
@@ -71,12 +85,31 @@ def _extract_state_dict(raw_ckpt: Any) -> dict[str, torch.Tensor]:
     return cleaned
 
 
+def _infer_single_stem_pair(raw_insts: list[str], target_raw: str | None) -> tuple[str, str]:
+    """为 1-stem 模型规范化 (主输出轨名, 残差伴随轨名)。"""
+    target_inst = _normalize_instrument_name(target_raw or (raw_insts[0] if raw_insts else "vocals"))
+    if target_inst == "other" and "vocals" in raw_insts:
+        return "instrumental", "vocals"
+    if target_inst == "vocals":
+        return "vocals", "instrumental"
+    if target_inst == "instrumental":
+        return "instrumental", "vocals"
+    if target_inst == "noreverb":
+        return "noreverb", "reverb"
+    for cand in raw_insts:
+        if cand != target_inst:
+            return target_inst, ("vocals" if target_inst == "other" else cand)
+    return target_inst, "instrumental"
+
+
 def load_roformer_bundle(
     ckpt_path: str | Any,
     yaml_path: str | Any,
     device: str = "cuda",
+    *,
+    arch: str = "auto",
 ) -> RoformerBundle:
-    """安全加载 BS-RoFormer 权重与配置（支持 ``!!python/tuple`` YAML）。"""
+    """安全加载 BS-RoFormer / HyperACE / Mel-Band RoFormer 权重与配置。"""
     ok_zip, why_zip = torch_zip_integrity(ckpt_path)
     if not ok_zip:
         raise ModelLoadError(f"RoFormer 权重不完整（{why_zip}）：{ckpt_path}")
@@ -87,6 +120,7 @@ def load_roformer_bundle(
         raise ModelLoadError(f"RoFormer YAML 配置解析失败：{exc}") from exc
 
     audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
+    model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
     train_cfg = cfg.get("training", {}) if isinstance(cfg.get("training"), dict) else {}
     infer_cfg = cfg.get("inference", {}) if isinstance(cfg.get("inference"), dict) else {}
 
@@ -94,25 +128,62 @@ def load_roformer_bundle(
     chunk_size = int(audio_cfg.get("chunk_size", 485100))
     num_overlap = max(4, int(infer_cfg.get("num_overlap", 4)))
 
-    model = build_bs_roformer_from_config(cfg)
     try:
         raw_ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd = _extract_state_dict(raw_ckpt)
         del raw_ckpt
+    except Exception as exc:  # noqa: BLE001
+        raise ModelLoadError(f"RoFormer 权重读取失败：{exc}") from exc
+
+    req_arch = (arch or "auto").strip().lower()
+    is_mel = req_arch == "mel_band_roformer" or (
+        req_arch == "auto" and "num_bands" in model_cfg and "freqs_per_bands" not in model_cfg
+    )
+    if is_mel:
+        resolved_arch = "mel_band_roformer"
+        model: BSRoformer | MelBandRoformer = build_mel_band_roformer_from_config(cfg)
+    else:
+        use_hyperace = req_arch == "bs_roformer_hyperace" or any(".segm." in k for k in sd)
+        resolved_arch = "bs_roformer_hyperace" if use_hyperace else "bs_roformer"
+        model = build_bs_roformer_from_config(cfg, use_hyperace=use_hyperace)
+
+    try:
         model.load_state_dict(sd, strict=True)
         del sd
     except Exception as exc:  # noqa: BLE001
-        raise ModelLoadError(f"RoFormer 权重加载失败：{exc}") from exc
+        raise ModelLoadError(f"RoFormer 权重加载失败（{resolved_arch}）：{exc}") from exc
 
-    raw_insts = train_cfg.get("instruments") or []
-    instruments = [_normalize_instrument_name(x) for x in raw_insts]
-    if len(instruments) != model.num_stems:
+    raw_insts = [_normalize_instrument_name(x) for x in (train_cfg.get("instruments") or [])]
+    instruments = list(raw_insts)
+    emit_residual_instrumental = False
+    residual_instrument: str | None = None
+    if model.num_stems == 1:
+        primary_inst, residual_inst = _infer_single_stem_pair(
+            raw_insts, train_cfg.get("target_instrument")
+        )
+        instruments = [primary_inst]
+        emit_residual_instrumental = True
+        residual_instrument = residual_inst
+    elif len(instruments) != model.num_stems:
         if model.num_stems == 6:
             instruments = ["bass", "drums", "other", "vocals", "guitar", "piano"]
         elif model.num_stems == 4:
             instruments = ["drums", "bass", "other", "vocals"]
         else:
             instruments = [f"stem_{i}" for i in range(model.num_stems)]
+
+    if is_gpu_device(device) and chunk_size > 485100:
+        try:
+            st = gpu_stats()
+            if st.available and 0 < st.total_mib <= 9216:
+                log.info(
+                    "8GB 显存防护（%s）：将 RoFormer chunk_size 从 %d 封顶为 485100",
+                    resolved_arch,
+                    chunk_size,
+                )
+                chunk_size = 485100
+        except Exception:  # noqa: BLE001
+            chunk_size = 485100
 
     model.to(device)
     model.eval()
@@ -124,6 +195,9 @@ def load_roformer_bundle(
         chunk_size=chunk_size,
         num_overlap=num_overlap,
         device=device,
+        emit_residual_instrumental=emit_residual_instrumental,
+        residual_instrument=residual_instrument,
+        arch=resolved_arch,
     )
 
 
@@ -190,9 +264,14 @@ def separate_with_roformer(
     if not starts or starts[-1] + eff_chunk < eff_total:
         starts.append(max(0, eff_total - eff_chunk))
 
-    use_amp = device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    amp_ctx = torch.autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext()
+    if device.type == "cuda":
+        amp_dtype = torch.bfloat16 if gpu_bf16_supported(device) else torch.float16
+        amp_ctx = gpu_autocast(device, dtype=amp_dtype)
+    elif device.type == "xpu" and gpu_bf16_supported(device):
+        # Intel XPU 下若不支持 bf16 则直接跑稳健 FP32（avoid float16 oneMKL FFT crash）
+        amp_ctx = gpu_autocast(device, dtype=torch.bfloat16)
+    else:
+        amp_ctx = nullcontext()
 
     try:
         with torch.inference_mode():
@@ -222,7 +301,14 @@ def separate_with_roformer(
 
                 if progress_cb is not None:
                     frac = (idx + 1) / max(1, len(starts))
-                    progress_cb(0.05 + 0.88 * frac, f"BS-RoFormer 分离中 {idx + 1}/{len(starts)} 段")
+                    stage_prefix = (
+                        "Mel-Band 去混响中"
+                        if bundle.arch == "mel_band_roformer"
+                        else "BS-RoFormer HyperACE 分离中"
+                        if bundle.arch == "bs_roformer_hyperace"
+                        else "BS-RoFormer 分离中"
+                    )
+                    progress_cb(0.05 + 0.88 * frac, f"{stage_prefix} {idx + 1}/{len(starts)} 段")
     except Exception as exc:
         if is_oom_error(exc):
             empty_cache()
@@ -230,7 +316,15 @@ def separate_with_roformer(
 
     result_cpu = result_cpu / counter_cpu.clamp_min(1e-8)
     result_cpu = result_cpu[:, :, :total_len]
-    return [
+    out_tracks = [
         (inst_key, result_cpu[i].numpy())
         for i, inst_key in enumerate(bundle.instruments)
     ]
+    if bundle.emit_residual_instrumental and len(out_tracks) == 1:
+        primary_key, primary_arr = out_tracks[0]
+        res_key = bundle.residual_instrument or (
+            "vocals" if primary_key == "instrumental" else "instrumental"
+        )
+        residual = (arr[:, :total_len] - primary_arr).astype(np.float32, copy=False)
+        out_tracks.append((res_key, residual))
+    return out_tracks

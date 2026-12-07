@@ -1,0 +1,74 @@
+name: Build MuScriptor GGUF Sidecar (Windows Vulkan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      muscriptor_ref:
+        description: "muscriptor.cpp git ref (branch or tag)"
+        required: false
+        default: "main"
+  push:
+    tags:
+      - "gguf-sidecar-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-vulkan:
+    name: Windows x64 Vulkan Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout omip
+        uses: actions/checkout@v4
+
+      - name: Install LunarG Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.2.0
+        with:
+          vulkan-version: "1.3.296.0"
+          vulkan-components: Vulkan-Headers,Vulkan-Loader,glslc
+
+      - name: Setup Ninja & CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Clone DamRsn/muscriptor.cpp
+        shell: pwsh
+        run: |
+          $ref = "${{ github.event.inputs.muscriptor_ref || 'main' }}"
+          git clone --depth 1 --recurse-submodules --branch $ref `
+            https://github.com/audiohacking/muscriptor.cpp.git muscriptor_cpp
+
+      - name: Configure & Build (GGML_VULKAN=ON)
+        shell: pwsh
+        run: |
+          cmake -S muscriptor_cpp -B muscriptor_cpp/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON
+          cmake --build muscriptor_cpp/build --config Release --parallel
+
+      - name: Package omip-muscriptor-gguf Sidecar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/gguf-sidecar | Out-Null
+          $exe = Get-ChildItem -Path muscriptor_cpp/build -Recurse -Include "muscriptor*.exe" |
+            Where-Object { $_.Name -match "^muscriptor(-cli)?\.exe$" } |
+            Select-Object -First 1
+          if (-not $exe) { throw "Missing muscriptor executable" }
+          Copy-Item $exe.FullName dist/gguf-sidecar/omip-muscriptor-gguf.exe
+          Copy-Item native/muscriptor-gguf-sidecar/omip_sidecar_bridge.py dist/gguf-sidecar/
+          Copy-Item native/muscriptor-gguf-sidecar/README.md dist/gguf-sidecar/
+          $hash = (Get-FileHash dist/gguf-sidecar/omip-muscriptor-gguf.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  omip-muscriptor-gguf.exe" | Set-Content dist/gguf-sidecar/SHA256SUMS.txt
+          Compress-Archive -Path dist/gguf-sidecar/* -DestinationPath dist/omip-muscriptor-gguf-win64-vulkan.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omip-muscriptor-gguf-win64-vulkan
+          path: dist/omip-muscriptor-gguf-win64-vulkan.zip
+
+      - name: Attach to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/omip-muscriptor-gguf-win64-vulkan.zip

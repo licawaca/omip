@@ -79,18 +79,22 @@ def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 
 def _resolve_ffmpeg() -> str | None:
-    """优先使用随包 ``tools/ffmpeg/ffmpeg.exe``，缺失时回退系统 PATH。"""
-    bundled = pathlib.Path(FFMPEG)
-    if bundled.is_file():
-        return str(bundled)
+    """按用户零配置安装 → 随包 ``tools/ffmpeg`` → 系统 PATH 顺序解析 ffmpeg。"""
+    from ..config import user_ffmpeg_dir  # noqa: PLC0415
+
+    for cand in (user_ffmpeg_dir() / "ffmpeg.exe", user_ffmpeg_dir() / "ffmpeg", pathlib.Path(FFMPEG)):
+        if cand.is_file():
+            return str(cand)
     return shutil.which("ffmpeg")
 
 
 def _resolve_ffprobe() -> str | None:
-    """优先使用随包 ``tools/ffmpeg/ffprobe.exe``，缺失时回退系统 PATH。"""
-    bundled = pathlib.Path(FFPROBE)
-    if bundled.is_file():
-        return str(bundled)
+    """按用户零配置安装 → 随包 ``tools/ffmpeg`` → 系统 PATH 顺序解析 ffprobe。"""
+    from ..config import user_ffmpeg_dir  # noqa: PLC0415
+
+    for cand in (user_ffmpeg_dir() / "ffprobe.exe", user_ffmpeg_dir() / "ffprobe", pathlib.Path(FFPROBE)):
+        if cand.is_file():
+            return str(cand)
     return shutil.which("ffprobe")
 
 

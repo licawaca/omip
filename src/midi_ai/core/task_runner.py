@@ -160,6 +160,10 @@ class TaskContext:
             "task_id": self.task.id,
         })
 
+    def emit_event(self, payload: dict[str, Any]) -> None:
+        """向实时 WS 广播通道发送自定义结构化事件（如流式音符预览）。"""
+        self._emit_fn(payload)
+
 
 class TaskRunner:
     """纯 Python 串行任务队列管理器（无任何 Qt 依赖）。"""
@@ -276,17 +280,24 @@ class TaskRunner:
         key: str = "",
         meta: dict[str, Any] | None = None,
         unique: bool = True,
+        replace_existing: bool = False,
     ) -> Task:
+        replaced_snaps: list[dict[str, Any]] = []
         with self._lock:
             if unique and key:
                 for t in self._tasks.values():
-                    if t.key == key and t.is_active:
-                        self._emit({
-                            "type": "task_rejected",
-                            "key": key,
-                            "existing_id": t.id,
-                        })
-                        raise TaskConflict(key, t)
+                    if t.key == key and t.is_active and not t.cancel_flag:
+                        if replace_existing:
+                            t.cancel_flag = True
+                            t.stage = "已由新请求取代"
+                            replaced_snaps.append(t.to_dict())
+                        else:
+                            self._emit({
+                                "type": "task_rejected",
+                                "key": key,
+                                "existing_id": t.id,
+                            })
+                            raise TaskConflict(key, t)
 
             tid = uuid.uuid4().hex[:10]
             task = Task(
@@ -300,8 +311,45 @@ class TaskRunner:
             self._order.append(tid)
             self._queue.put((task, fn))
 
+        for snap in replaced_snaps:
+            self._emit({"type": "task_updated", "task": snap})
         self._emit({"type": "task_added", "task": task.to_dict()})
         return task
+
+    def cancel_by_key(self, key: str) -> list[str]:
+        if not key:
+            return []
+        snaps: list[dict[str, Any]] = []
+        ids: list[str] = []
+        with self._lock:
+            for t in self._tasks.values():
+                if t.key == key and t.is_active and not t.cancel_flag:
+                    t.cancel_flag = True
+                    t.stage = "正在取消…"
+                    ids.append(t.id)
+                    snaps.append(t.to_dict())
+        for snap in snaps:
+            self._emit({"type": "task_updated", "task": snap})
+        return ids
+
+    def cancel_by_song(self, song_id: str) -> list[str]:
+        if not song_id:
+            return []
+        prefix = f"{song_id}:"
+        snaps: list[dict[str, Any]] = []
+        ids: list[str] = []
+        with self._lock:
+            for t in self._tasks.values():
+                if not t.is_active:
+                    continue
+                if t.meta.get("song_id") == song_id or t.key.startswith(prefix):
+                    t.cancel_flag = True
+                    t.stage = "曲目已移除，正在取消…"
+                    ids.append(t.id)
+                    snaps.append(t.to_dict())
+        for snap in snaps:
+            self._emit({"type": "task_updated", "task": snap})
+        return ids
 
     def cancel(self, task_id: str) -> bool:
         with self._lock:

@@ -16,6 +16,7 @@ import { omipClient } from "../api/client";
 import {
   attachAudioElement,
   cancelAudioRamp,
+  detachAudioElement,
   rampAudioVolume,
   resumeAudioContext,
   setAudioVolumeSmooth,
@@ -23,6 +24,7 @@ import {
   waitForAudioSeeked,
 } from "../utils/audioRamp";
 import type { SongSummary } from "../types/api";
+import { useI18n } from "../i18n";
 
 export interface StemMixerState {
   selected: boolean;
@@ -41,9 +43,19 @@ export interface TransportBarProps {
   playing: boolean;
   onPlayingChange: (playing: boolean) => void;
   pauseNonce?: number;
+  spaceBound?: boolean;
   rendering: boolean;
   onRenderMidi: () => void;
   onUpdateBpm: (payload: { bpm?: number; detect?: boolean }) => Promise<void>;
+  loopA?: number | null;
+  loopB?: number | null;
+  onSetLoopA?: () => void;
+  onSetLoopB?: () => void;
+  onClearLoopAB?: () => void;
+  backingMode?: boolean;
+  backingBusy?: boolean;
+  onToggleBackingMode?: () => void;
+  externalHoldPause?: boolean;
 }
 
 function fmtTime(sec: number): string {
@@ -64,14 +76,25 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   playing,
   onPlayingChange,
   pauseNonce = 0,
+  spaceBound = false,
   rendering,
   onRenderMidi,
   onUpdateBpm,
+  loopA = null,
+  loopB = null,
+  onSetLoopA,
+  onSetLoopB,
+  onClearLoopAB,
+  backingMode = false,
+  backingBusy = false,
+  onToggleBackingMode,
+  externalHoldPause = false,
 }) => {
   const origAudioRef = useRef<HTMLAudioElement>(null);
   const midiAudioRef = useRef<HTMLAudioElement>(null);
 
   const [loop, setLoop] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   // 0 = 纯原曲 (ORIG), 0.5 = 柔和恒响度均衡混音 (~80:80), 1 = 纯 MIDI
   const [mix, setMix] = useState(0.5);
   const [masterVol, setMasterVol] = useState(1.0);
@@ -79,10 +102,17 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
   const [bpmDraft, setBpmDraft] = useState("120");
   const [bpmBusy, setBpmBusy] = useState(false);
+  const loopARef = useRef<number | null>(loopA);
+  loopARef.current = loopA;
+  const loopBRef = useRef<number | null>(loopB);
+  loopBRef.current = loopB;
+  const playbackRateRef = useRef<number>(playbackRate);
+  playbackRateRef.current = playbackRate;
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
-  const playingRef = useRef(playing);
-  playingRef.current = playing;
+  const effectivePlaying = playing && !externalHoldPause;
+  const playingRef = useRef(effectivePlaying);
+  playingRef.current = effectivePlaying;
   const propScrubbingRef = useRef(scrubbing);
   propScrubbingRef.current = scrubbing;
   const localScrubbingRef = useRef(false);
@@ -109,8 +139,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     };
   };
 
-  const origUrl = omipClient.mediaUrl(song?.media_url);
+  const origUrl = omipClient.mediaUrl(
+    backingMode && song?.backing_url ? song.backing_url : song?.media_url
+  );
   const midiUrl = omipClient.mediaUrl(song?.rendered_url);
+  const effMix = !origUrl && midiUrl ? 1 : mix;
 
   const clearDiscreteSeekTimer = () => {
     if (discreteSeekTimerRef.current !== null) {
@@ -219,6 +252,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       clearDiscreteSeekTimer();
       cancelAudioRamp(origAudioRef.current);
       cancelAudioRamp(midiAudioRef.current);
+      detachAudioElement(origAudioRef.current);
+      detachAudioElement(midiAudioRef.current);
     };
   }, []);
 
@@ -287,9 +322,21 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     if (activeBpm) setBpmDraft(String(Math.round(activeBpm)));
   }, [song?.bpm_user, song?.bpm_detected]);
 
+  // 同步原曲与 MIDI 播放倍速（保持不变调 preservesPitch）
+  useEffect(() => {
+    const rate = Math.max(0.5, Math.min(1.5, playbackRate));
+    for (const el of [origAudioRef.current, midiAudioRef.current]) {
+      if (!el) continue;
+      el.playbackRate = rate;
+      if ("preservesPitch" in el) {
+        (el as HTMLAudioElement & { preservesPitch: boolean }).preservesPitch = true;
+      }
+    }
+  }, [playbackRate, origUrl, midiUrl, song?.id]);
+
   // 柔和恒响度同步原曲与 MIDI 双轨音量（包含音轨挂载切换；拖动/淡入淡出期间不打断包络）
   useEffect(() => {
-    const gains = computeDesiredGains(mix, masterVol, masterMuted);
+    const gains = computeDesiredGains(effMix, masterVol, masterMuted);
     desiredGainsRef.current = gains;
     if (origAudioRef.current) attachAudioElement(origAudioRef.current);
     if (midiAudioRef.current) attachAudioElement(midiAudioRef.current);
@@ -300,7 +347,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     if (midiAudioRef.current) {
       setAudioVolumeSmooth(midiAudioRef.current, gains.midi, 8);
     }
-  }, [mix, masterVol, masterMuted, origUrl, midiUrl]);
+  }, [effMix, masterVol, masterMuted, origUrl, midiUrl]);
 
   // 监听外部画布（波形图 / 钢琴卷帘）开始与结束拖动蓝线
   const prevPropScrubbingRef = useRef(scrubbing);
@@ -333,21 +380,21 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     }
   }, [seekNonce, currentTime, origUrl, midiUrl]);
 
-  // 响应 playing 启停原曲 + MIDI（带淡入淡出保护，避免启停瞬间爆音与 busy 锁死）
+  // 响应 effectivePlaying 启停原曲 + MIDI（带淡入淡出保护，避免启停瞬间爆音与 busy 锁死；Wait Mode 冻结时只暂停不丢失 playing 状态）
   useEffect(() => {
     const sessionId = ++playSessionIdRef.current;
     const a = origAudioRef.current;
     const m = midiAudioRef.current;
 
-    if (!playing || !song) {
+    if (!effectivePlaying || !song) {
       void (async () => {
         pauseFadeBusyRef.current = true;
         try {
           await Promise.all([
-            a && !a.paused ? rampAudioVolume(a, 0, 18) : Promise.resolve(),
-            m && !m.paused ? rampAudioVolume(m, 0, 18) : Promise.resolve(),
+            a && !a.paused ? rampAudioVolume(a, 0, 12) : Promise.resolve(),
+            m && !m.paused ? rampAudioVolume(m, 0, 12) : Promise.resolve(),
           ]);
-          await sleepMs(12);
+          await sleepMs(8);
           if (sessionId !== playSessionIdRef.current || playingRef.current) return;
           a?.pause();
           m?.pause();
@@ -377,15 +424,15 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         const doStart = () => {
           if (!playingRef.current || sessionId !== playSessionIdRef.current || isScrubbingNow()) return;
           cancelAudioRamp(el);
-          setAudioVolumeSmooth(el, 0, 0);
           if (el.paused) {
+            setAudioVolumeSmooth(el, 0, 0);
             void el.play().then(() => {
               if (playingRef.current && sessionId === playSessionIdRef.current && !isScrubbingNow()) {
                 void rampAudioVolume(el, desiredGainsRef.current[targetVolKey], 26);
               }
             }).catch(() => {});
           } else {
-            void rampAudioVolume(el, desiredGainsRef.current[targetVolKey], 26);
+            void rampAudioVolume(el, desiredGainsRef.current[targetVolKey], 16);
           }
         };
         if (el.readyState >= 1 && Math.abs((el.currentTime || 0) - target) > 0.08) {
@@ -426,7 +473,29 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     return () => {
       for (const fn of cleanups) fn();
     };
-  }, [playing, song?.id, origUrl, midiUrl]);
+  }, [effectivePlaying, song?.id, origUrl, midiUrl]);
+
+  // 暂停状态下切换单/双手缓存（仅 midiUrl 变更，song?.id 不变）时，提前将新 MIDI 音频对齐到当前游标
+  useEffect(() => {
+    const m = midiAudioRef.current;
+    if (!m || !midiUrl || effectivePlaying) return;
+    const syncPausedTime = () => {
+      const target = currentTimeRef.current;
+      if (target > 0.02 && Math.abs((m.currentTime || 0) - target) > 0.05) {
+        try {
+          m.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+    };
+    if (m.readyState >= 1) {
+      syncPausedTime();
+      return;
+    }
+    m.addEventListener("loadedmetadata", syncPausedTime, { once: true });
+    return () => m.removeEventListener("loadedmetadata", syncPausedTime);
+  }, [midiUrl, effectivePlaying]);
 
   // 高帧率时钟驱动（拖动或跳转保护期间绝不回写 currentTime，防止蓝线无法拖动；同时无爆音消除漂移）
   const lastMidiResyncRef = useRef(0);
@@ -469,7 +538,21 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           return;
         }
       } else if (driverEl) {
-        onTimeChange(driverEl.currentTime);
+        const curT = driverEl.currentTime;
+        const aBound = loopARef.current;
+        const bBound = loopBRef.current;
+        if (
+          aBound !== null &&
+          bBound !== null &&
+          bBound > aBound + 0.15 &&
+          curT >= bBound
+        ) {
+          void commitSmoothSeek(aBound, false);
+          onTimeChange(aBound);
+          if (playing) rafId = window.requestAnimationFrame(tick);
+          return;
+        }
+        onTimeChange(curT);
         const nowMs = performance.now();
         if (origUrl && midiUrl && a && m) {
           if (m.paused && !m.ended && m.readyState >= 2 && nowMs - lastRecoveryRef.current > 600) {
@@ -582,6 +665,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
   const togglePlay = () => {
     if (!song) return;
+    if (!playing && song.has_midi && !midiUrl && !rendering && effMix > 0.05) {
+      onRenderMidi();
+    }
     void resumeAudioContext();
     onPlayingChange(!playing);
   };
@@ -616,15 +702,21 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   };
 
   const duration = Math.max(song?.duration ?? 0, 0.1);
-  const { orig: origDisp, midi: midiDisp } = computeDesiredGains(mix, 1.0, false);
+  const { orig: origDisp, midi: midiDisp } = computeDesiredGains(effMix, 1.0, false);
   const origPct = Math.round(origDisp * 100);
   const midiPct = Math.round(midiDisp * 100);
-  const mixLabel =
-    mix <= 0.02 ? "纯原曲" : mix >= 0.98 ? "纯 MIDI" : `${origPct}:${midiPct}`;
+  const { t } = useI18n();
+  const mixLabel = !origUrl && midiUrl
+    ? t("transport.pureMidi")
+    : effMix <= 0.02
+      ? t("transport.pureOrig")
+      : effMix >= 0.98
+        ? t("transport.pureMidi")
+        : `${origPct}:${midiPct}`;
 
   return (
     <section
-      aria-label="原曲与 MIDI 主播放走带"
+      aria-label={t("transport.orig")}
       className="border-b border-line bg-surface px-3 py-1.5 flex flex-col gap-1.5 shrink-0 ojo-surface-luster"
     >
       {origUrl ? (
@@ -635,7 +727,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       ) : null}
 
       {/* 第一行：播放/停止/循环 + 时间码 + 蓝色主进度滑轨 + 重渲试听 + BPM */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center flex-wrap gap-x-2 gap-y-1.5 min-w-0">
         <div className="flex items-center gap-1 shrink-0">
           <Button
             size="sm"
@@ -643,15 +735,16 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             disabled={!song}
             icon={playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             onClick={togglePlay}
+            title={spaceBound ? t("transport.spaceBoundTip") : undefined}
           >
-            {playing ? "暂停" : "试听"}
+            {playing ? t("transport.pause") : t("transport.play")}
           </Button>
           <button
             type="button"
             disabled={!song}
             onClick={stopPlay}
-            aria-label="停止播放"
-            title="停止并归零"
+            aria-label={t("transport.stop")}
+            title={t("transport.stop")}
             className="h-7 w-7 rounded-[7px] border border-line bg-canvas text-ink-secondary hover:text-ink-primary hover:border-line-strong inline-flex items-center justify-center transition-all duration-150 ease-spring active:scale-95 disabled:opacity-45 disabled:pointer-events-none"
           >
             <Square className="w-3 h-3" />
@@ -661,8 +754,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             disabled={!song}
             aria-pressed={loop}
             onClick={() => setLoop((v) => !v)}
-            aria-label="循环播放"
-            title={loop ? "循环播放：已开启" : "循环播放：关闭"}
+            aria-label={t("transport.loop")}
+            title={t("transport.loop")}
             className={[
               "h-7 w-7 rounded-[7px] border inline-flex items-center justify-center transition-all duration-150 ease-spring active:scale-95 disabled:opacity-45 disabled:pointer-events-none",
               loop
@@ -679,7 +772,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           {fmtTime(song?.duration ?? 0)}
         </span>
 
-        <div className="flex-1 min-w-[90px] px-1">
+        <div className="flex-1 min-w-[64px] px-0.5">
           <Slider
             value={Math.min(duration, currentTime)}
             min={0}
@@ -687,14 +780,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             step={0.05}
             disabled={!song}
             variant="playhead"
-            ariaLabel="主播放进度"
+            ariaLabel={t("transport.play")}
             onDragStart={handleProgressDragStart}
             onChange={handleProgressChange}
             onDragEnd={handleProgressDragEnd}
           />
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap max-w-full">
           <Button
             size="sm"
             variant="outline"
@@ -702,9 +795,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             feedback={rendering ? "loading" : "idle"}
             icon={<RefreshCw className="w-3.5 h-3.5 text-audio-midi" />}
             onClick={onRenderMidi}
-            title="强制重新合成并刷新当前 MIDI 钢琴试听音频"
+            title={t("transport.rerender")}
           >
-            重渲试听
+            {rendering ? t("transport.rerendering") : t("transport.rerender")}
           </Button>
 
           <div className="flex items-center gap-1 rounded-[7px] border border-line bg-canvas px-2 h-7 shrink-0">
@@ -720,7 +813,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleApplyBpm();
               }}
-              aria-label="BPM 速度"
+              aria-label="BPM"
               className="w-12 bg-transparent text-right font-mono text-[12px] tabular-nums text-ink-primary focus:outline-none"
             />
             <span className="text-[10px] text-ink-disabled">BPM</span>
@@ -728,43 +821,42 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               type="button"
               disabled={!song || bpmBusy}
               onClick={() => void handleDetectBpm()}
-              className="ml-0.5 rounded-[5px] bg-elevated border border-line px-1.5 py-0.5 text-[11px] text-ink-secondary hover:text-ink-primary hover:border-line-strong transition-colors disabled:opacity-45"
-              title="AI 自动探测原曲 BPM"
+              className="ml-0.5 rounded-[5px] bg-elevated border border-line px-1.5 py-0.5 text-[11px] text-ink-secondary hover:text-ink-primary hover:border-line-strong transition-colors disabled:opacity-45 whitespace-nowrap"
+              title={t("transport.detectBpm")}
             >
-              测速
+              {t("transport.detectBpm")}
             </button>
           </div>
         </div>
       </div>
 
-      {/* 第二行：仅保留「ORIG 原曲 ↔ MIDI 合成」左右对比滑轨 + 总音量 */}
-      <div className="flex items-center justify-between gap-3 pt-1 border-t border-line/60">
-        <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-[540px]">
+      {/* 第二行：ORIG↔MIDI 混音 + 倍速不变调 + A-B 区间循环 + 总音量 */}
+      <div className="flex items-center justify-between gap-x-2 gap-y-1.5 pt-1 border-t border-line/60 flex-wrap">
+        <div className="flex items-center gap-1.5 flex-1 min-w-[200px] max-w-full flex-wrap">
           <button
             type="button"
-            disabled={!song}
+            disabled={!song || !origUrl}
             onClick={() => setMix(0)}
-            title="点击切至纯原曲 (ORIG)"
             className={[
-              "h-6 px-2 rounded-[5px] border font-mono text-[11px] font-semibold transition-all duration-150 ease-spring active:scale-95 shrink-0",
-              mix <= 0.15
+              "h-6 px-2 rounded-[5px] border font-mono text-[11px] font-semibold transition-all duration-150 ease-spring active:scale-95 shrink-0 disabled:opacity-45 whitespace-nowrap",
+              origUrl && effMix <= 0.15
                 ? "border-audio-orig/60 bg-audio-orig/16 text-audio-orig"
                 : "border-line bg-canvas text-ink-secondary hover:text-audio-orig",
             ].join(" ")}
           >
-            ORIG 原曲
+            {backingMode && song?.backing_url ? t("transport.backing") : t("transport.orig")}
           </button>
 
-          <div className="flex-1 min-w-[110px]">
+          <div className="flex-1 min-w-[72px] max-w-[180px]">
             <Slider
-              value={mix}
+              value={effMix}
               min={0}
               max={1}
               step={0.01}
-              disabled={!song}
+              disabled={!song || !origUrl}
               variant="crossfader"
               centerDetent={0.5}
-              ariaLabel="原曲与 MIDI 左右混音滑轨（双击回中）"
+              ariaLabel="ORIG-MIDI Mix"
               onChange={setMix}
               onDoubleClickReset={() => setMix(0.5)}
             />
@@ -772,45 +864,142 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
           <button
             type="button"
-            disabled={!song || !midiUrl}
-            onClick={() => setMix(1)}
-            title={midiUrl ? "点击切至纯 MIDI" : "转写完成后将自动生成 MIDI 试听"}
+            disabled={!song?.has_midi}
+            onClick={() => {
+              setMix(1);
+              if (!midiUrl && !rendering) {
+                onRenderMidi();
+              }
+            }}
             className={[
-              "h-6 px-2 rounded-[5px] border font-mono text-[11px] font-semibold transition-all duration-150 ease-spring active:scale-95 shrink-0 disabled:opacity-45",
-              mix >= 0.85 && midiUrl
+              "h-6 px-2 rounded-[5px] border font-mono text-[11px] font-semibold transition-all duration-150 ease-spring active:scale-95 shrink-0 disabled:opacity-45 whitespace-nowrap",
+              effMix >= 0.85 && song?.has_midi
                 ? "border-audio-midi/60 bg-audio-midi/16 text-audio-midi"
                 : "border-line bg-canvas text-ink-secondary hover:text-audio-midi",
             ].join(" ")}
           >
-            MIDI 合成
+            {t("transport.midi")}
           </button>
 
-          <span
-            className="px-2 h-6 inline-flex items-center rounded-[5px] border border-line bg-canvas font-mono text-[11px] tabular-nums text-ink-secondary shrink-0"
-            title="双击滑轨手柄恢复 50:50 等功率混音"
-          >
-            {song && !midiUrl ? "未渲染 MIDI" : mixLabel}
-          </span>
+          {song?.has_midi && !midiUrl ? (
+            <button
+              type="button"
+              disabled={rendering}
+              onClick={onRenderMidi}
+              className="px-2 h-6 inline-flex items-center rounded-[5px] border border-audio-midi/50 bg-audio-midi/12 hover:bg-audio-midi/20 font-mono text-[11px] tabular-nums text-audio-midi font-medium shrink-0 transition-colors disabled:opacity-60 whitespace-nowrap"
+            >
+              {rendering ? t("transport.renderingMid") : t("transport.renderBtnMid")}
+            </button>
+          ) : (
+            <span className="px-2 h-6 inline-flex items-center rounded-[5px] border border-line bg-canvas font-mono text-[11px] tabular-nums text-ink-secondary shrink-0 whitespace-nowrap">
+              {song && !midiUrl ? t("transport.unrenderedMidi") : mixLabel}
+            </span>
+          )}
+
+          {song?.has_piano_stem && onToggleBackingMode && (
+            <button
+              type="button"
+              disabled={backingBusy}
+              aria-pressed={backingMode}
+              onClick={onToggleBackingMode}
+              className={[
+                "h-6 px-2 rounded-[5px] border text-[11px] font-medium transition-colors shrink-0 disabled:opacity-45 whitespace-nowrap",
+                backingMode
+                  ? "border-secondary/60 bg-secondary/15 text-secondary font-semibold"
+                  : "border-line bg-canvas text-ink-secondary hover:text-ink-primary",
+              ].join(" ")}
+            >
+              {backingBusy
+                ? t("transport.backingBusy")
+                : backingMode
+                  ? t("transport.backingOn")
+                  : t("transport.backingOff")}
+            </button>
+          )}
+        </div>
+
+        {/* 倍速 + A-B 区间循环 */}
+        <div className="flex items-center gap-2 min-w-0 max-w-full flex-wrap">
+          <div className="flex items-center rounded-[5px] border border-line bg-canvas p-0.5 gap-0.5">
+            {[0.5, 0.75, 1.0, 1.25].map((r) => (
+              <button
+                key={r}
+                type="button"
+                disabled={!song}
+                onClick={() => setPlaybackRate(r)}
+                className={[
+                  "h-5 px-1.5 rounded-[4px] font-mono text-[10px] tabular-nums transition-colors disabled:opacity-45",
+                  Math.abs(playbackRate - r) < 0.01
+                    ? "bg-primary text-canvas font-semibold"
+                    : "text-ink-secondary hover:text-ink-primary",
+                ].join(" ")}
+              >
+                {r === 1 ? "1x" : `${r}x`}
+              </button>
+            ))}
+          </div>
+
+          {onSetLoopA && onSetLoopB && onClearLoopAB && (
+            <div className="flex items-center rounded-[5px] border border-line bg-canvas p-0.5 gap-0.5 font-mono text-[10px] tabular-nums">
+              <button
+                type="button"
+                disabled={!song}
+                onClick={onSetLoopA}
+                className={[
+                  "h-5 px-1.5 rounded-[4px] transition-colors disabled:opacity-45 whitespace-nowrap",
+                  loopA !== null
+                    ? "bg-audio-stem/20 text-audio-stem font-semibold"
+                    : "text-ink-secondary hover:text-ink-primary",
+                ].join(" ")}
+                title={t("transport.setA")}
+              >
+                {loopA !== null ? `A ${fmtTime(loopA).slice(0, 5)}` : t("transport.setA")}
+              </button>
+              <button
+                type="button"
+                disabled={!song}
+                onClick={onSetLoopB}
+                className={[
+                  "h-5 px-1.5 rounded-[4px] transition-colors disabled:opacity-45 whitespace-nowrap",
+                  loopB !== null
+                    ? "bg-audio-stem/20 text-audio-stem font-semibold"
+                    : "text-ink-secondary hover:text-ink-primary",
+                ].join(" ")}
+                title={t("transport.setB")}
+              >
+                {loopB !== null ? `B ${fmtTime(loopB).slice(0, 5)}` : t("transport.setB")}
+              </button>
+              {(loopA !== null || loopB !== null) && (
+                <button
+                  type="button"
+                  onClick={onClearLoopAB}
+                  className="h-5 px-1.5 rounded-[4px] text-ink-disabled hover:text-status-error transition-colors"
+                  title={t("transport.clearAB")}
+                >
+                  {t("transport.clearAbShort")}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 总音量 MASTER */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setMasterMuted((v) => !v)}
-            aria-label={masterMuted ? "取消静音" : "总音量静音"}
-            title={masterMuted ? "取消静音" : "静音"}
-            className="h-6 px-1.5 rounded-[5px] inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink-primary hover:bg-elevated transition-colors"
+            aria-label={masterMuted ? t("transport.unmuteAll") : t("transport.muteAll")}
+            title={masterMuted ? t("transport.unmuteAll") : t("transport.muteAll")}
+            className="h-6 px-1 rounded-[5px] inline-flex items-center gap-1 text-[11px] text-ink-secondary hover:text-ink-primary hover:bg-elevated transition-colors"
           >
             {masterMuted ? (
               <VolumeX className="w-3.5 h-3.5 text-status-error" />
             ) : (
               <Volume2 className="w-3.5 h-3.5 text-ink-primary" />
             )}
-            <span className="font-mono text-[10px] tracking-wide text-ink-disabled">MASTER</span>
           </button>
 
-          <div className="w-24">
+          <div className="w-20">
             <Slider
               value={masterMuted ? 0 : masterVol}
               min={0}
@@ -818,7 +1007,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               step={0.02}
               size="sm"
               tone="primary"
-              ariaLabel="总音量"
+              ariaLabel={t("transport.master")}
               onChange={(v) => {
                 setMasterMuted(false);
                 setMasterVol(v);
@@ -826,8 +1015,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             />
           </div>
 
-          <span className="w-9 text-right font-mono text-[11px] tabular-nums text-ink-secondary">
-            {masterMuted ? "静音" : `${Math.round(masterVol * 100)}%`}
+          <span className="w-9 text-right font-mono text-[11px] tabular-nums text-ink-secondary shrink-0">
+            {masterMuted ? t("transport.muteAll") : `${Math.round(masterVol * 100)}%`}
           </span>
         </div>
       </div>

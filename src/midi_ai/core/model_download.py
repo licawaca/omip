@@ -1635,6 +1635,10 @@ def download_model(
         if not token:
             raise ModelDownloadError("该受限模型需要配置 Hugging Face Read Token 并同意协议后方可下载。")
         extra_headers = {"Authorization": f"Bearer {token}"}
+    elif spec.get("optional_token"):
+        token = load_hf_token()
+        if token:
+            extra_headers = {"Authorization": f"Bearer {token}"}
 
     try:
         if multi_files:
@@ -1704,7 +1708,32 @@ def download_model(
         else:
             discard_part(dest)
         raise
-    except ModelDownloadError:
+    except ModelDownloadError as exc:
+        err_s = str(exc)
+        if spec.get("requires_token") and ("403" in err_s or "Forbidden" in err_s):
+            hf_repo = str(spec.get("hf_repo") or "MuScriptor/muscriptor-medium")
+            raise ModelDownloadError(
+                f"HTTP 403（未同意仓库协议）：您的 Hugging Face 账号尚未同意 {hf_repo} 的许可协议，"
+                f"请打开 https://huggingface.co/{hf_repo} 点击「Agree and access repository」后重试下载。"
+            ) from exc
+        if spec.get("optional_token") and extra_headers:
+            if any(code in err_s for code in ("401", "403", "Unauthorized", "Forbidden")):
+                log.warning("可选 HF Token 返回鉴权拒绝（可能已过期），剥离 Authorization 头匿名重试：%s", key)
+                if not multi_files:
+                    outcome = _download_single_target(
+                        dest,
+                        list(spec.get("urls", [])),
+                        spec.get("sha256"),
+                        spec.get("package"),
+                        progress,
+                        timeout,
+                        stop_event,
+                        spec.get("expected_size"),
+                        extra_headers=None,
+                    )
+                    _copy_extra_files(spec.get("extra", []), dest.parent)
+                    outcome.key = key
+                    return outcome
         # 保留 .part + 来源标记：用户再次点击下载时按 Range 断点续传。
         raise
     except BaseException as exc:  # noqa: BLE001 - 未知异常也要收敛成明确错误

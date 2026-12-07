@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 
 export interface WaveformCanvasProps {
   peaks: [number, number][];
@@ -27,8 +28,10 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   onScrubStart,
   onScrubEnd,
   onScrubbingChange,
-  label = "原曲音频波形",
+  label,
 }) => {
+  const { t } = useI18n();
+  const displayLabel = label ?? t("waveform.origTrack");
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [scrubbing, setScrubbing] = useState(false);
@@ -282,14 +285,17 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
 
   return (
     <div className="border-b border-line bg-canvas shrink-0">
-      <div className="h-6 px-3 border-b border-line/60 bg-surface/60 flex items-center justify-between text-[11px] text-ink-secondary">
+      <div className="h-6 px-3 border-b border-line/60 bg-surface/60 flex items-center justify-between gap-2 text-[11px] text-ink-secondary">
         <div className="flex items-center gap-2 min-w-0">
           <span className="h-2 w-2 rounded-full bg-audio-orig shrink-0" />
-          <span className="font-medium text-ink-primary shrink-0">原曲波形</span>
-          <span className="text-ink-disabled truncate">{label}</span>
+          <span className="font-medium text-ink-primary shrink-0">{t("waveform.origTrack")}</span>
+          <span className="text-ink-disabled truncate">{displayLabel}</span>
         </div>
-        <span className="font-mono tabular-nums shrink-0">
-          视窗 {viewStart.toFixed(1)}s – {(viewStart + viewDuration).toFixed(1)}s · 按住蓝线可左右拖动
+        <span className="font-mono tabular-nums shrink-0 truncate max-w-[55%]">
+          {t("waveform.hint", {
+            start: viewStart.toFixed(1),
+            end: (viewStart + viewDuration).toFixed(1),
+          })}
         </span>
       </div>
       <div
@@ -304,7 +310,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
           "h-14 w-full relative overflow-hidden touch-none",
           panning ? "cursor-grabbing" : scrubbing ? "cursor-ew-resize" : "cursor-pointer",
         ].join(" ")}
-        title="左键点击或按住拖蓝线定位 · 按住右键左右平移视窗"
+        title={t("wave.tip")}
       >
         <canvas ref={canvasRef} className="block w-full h-full" />
       </div>

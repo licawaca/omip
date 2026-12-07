@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export type StemExportExt = "wav" | "flac" | "mp3" | "m4a" | "ogg";
 
@@ -34,6 +35,7 @@ export const StemExportMenu: React.FC<StemExportMenuProps> = ({
   align = "right",
   compact = true,
 }) => {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const rootRef = useRef<HTMLDivElement>(null);
@@ -98,6 +100,14 @@ export const StemExportMenu: React.FC<StemExportMenuProps> = ({
     };
   }, [open]);
 
+  const formatOptions: StemFormatOption[] = [
+    { ext: "wav", label: t("stem.wav"), badge: t("stem.wavBadge") },
+    { ext: "flac", label: t("stem.flac"), badge: t("stem.flacBadge") },
+    { ext: "mp3", label: t("stem.mp3"), badge: "320 kbps" },
+    { ext: "m4a", label: t("stem.m4a"), badge: t("stem.m4aBadge") },
+    { ext: "ogg", label: t("stem.ogg"), badge: t("stem.oggBadge") },
+  ];
+
   return (
     <div ref={rootRef} className="relative inline-flex shrink-0">
       <button
@@ -109,8 +119,8 @@ export const StemExportMenu: React.FC<StemExportMenuProps> = ({
         }}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`导出 ${stemLabel} 音频（多格式）`}
-        title={`导出 ${stemLabel}（可选 WAV / FLAC / MP3 / M4A / OGG）`}
+        aria-label={t("stem.menuAria", { stem: stemLabel })}
+        title={t("stem.menuAria", { stem: stemLabel })}
         className={
           compact
             ? "h-6 w-6 rounded-[6px] border border-line bg-canvas text-ink-secondary hover:text-ink-primary hover:border-line-strong hover:bg-active inline-flex items-center justify-center transition-all duration-150 active:scale-95"
@@ -132,12 +142,12 @@ export const StemExportMenu: React.FC<StemExportMenuProps> = ({
               left: `${coords.left}px`,
               backgroundColor: "var(--color-surface-elevated)",
             }}
-            className="ojo-pop-in fixed z-[9999] w-[188px] rounded-[9px] border border-line-strong bg-elevated p-1 shadow-dropdown"
+            className="ojo-pop-in fixed z-[9999] w-[198px] rounded-[9px] border border-line-strong bg-elevated p-1 shadow-dropdown"
           >
             <div className="px-2 py-1 text-[10px] font-medium text-ink-secondary border-b border-line mb-1 truncate">
-              选择「{stemLabel}」导出格式
+              {t("stem.menuTitle", { stem: stemLabel })}
             </div>
-            {STEM_EXPORT_FORMAT_OPTIONS.map((opt) => (
+            {formatOptions.map((opt) => (
               <button
                 key={opt.ext}
                 type="button"

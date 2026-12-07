@@ -261,9 +261,11 @@ def _decode_single_segment_with_status(
     max_tokens: int = MAX_BLOCK_LEN,
     cancel_cb: CancelCb | None = None,
 ) -> tuple[list[Token], bool]:
-    use_bf16 = device.type == "cuda" and cache_dtype == torch.bfloat16
+    from ..gpu import gpu_autocast, gpu_bf16_supported, is_gpu_device  # noqa: PLC0415
+
+    use_bf16 = is_gpu_device(device) and cache_dtype == torch.bfloat16
     autocast_ctx = (
-        torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+        gpu_autocast(device, dtype=torch.bfloat16) if use_bf16 else nullcontext()
     )
 
     with torch.inference_mode(), autocast_ctx:
@@ -496,7 +498,9 @@ def transcribe_waveform(
     transform = (audio_transform or AriaAudioTransform()).to(device)
     transform.eval()
 
-    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+    from ..gpu import gpu_bf16_supported, is_gpu_device  # noqa: PLC0415
+
+    if is_gpu_device(device) and gpu_bf16_supported(device):
         cache_dtype = torch.bfloat16
     else:
         cache_dtype = torch.float32

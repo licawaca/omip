@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         if server_holder:
             server_holder[0].should_exit = True
 
-    app = create_app(token=token, shutdown_cb=_request_shutdown)
+    app = create_app(token=token, shutdown_cb=_request_shutdown, persist_session=True)
     config = uvicorn.Config(
         app,
         host=args.host,

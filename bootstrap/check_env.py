@@ -38,7 +38,7 @@ VENV_PYTHON = VENV_DIR / "Scripts" / "python.exe"
 
 #: 发行版名 -> (版本约束, 说明)。约束支持 ``==`` / ``>=`` / ``*``。
 REQUIRED: dict[str, tuple[str, str]] = {
-    "torch": ("*", "深度学习框架（按显卡档位选择 cu128 / cu124 / cpu 构建）"),
+    "torch": ("*", "深度学习框架（按显卡档位选择 cu128 / cu124 / rocm / xpu / cpu 构建）"),
     "torchaudio": ("*", "音频读取、重采样与 Mel 频谱"),
     "setuptools": ("==80.9.0", "固定构建工具版本，避免旧版打包缺文件"),
     "transkun": ("==2.0.1", "钢琴转写主力模型 Transkun 2.0"),
@@ -67,6 +67,11 @@ REQUIRED: dict[str, tuple[str, str]] = {
 
 #: 允许互为等价提供者的发行版名（首个命中即视为已安装）。
 PROVIDERS: dict[str, tuple[str, ...]] = {}
+
+#: 可选增强包（缺失时不阻断启动，但会在检查报告中提示）。
+OPTIONAL: dict[str, tuple[str, str]] = {
+    "beat-this": ("*", "Beat This 真实节拍与强拍追踪（未装时回退 librosa/MIDI 追踪）"),
+}
 
 
 def _norm(name: str) -> str:
@@ -129,13 +134,18 @@ def _resolve_distribution(dist_name: str) -> tuple[str | None, str | None]:
 
 
 def find_ffmpeg() -> str | None:
-    """查找 ffmpeg：先 PATH，再随包 ``tools\\ffmpeg\\ffmpeg.exe``。"""
+    """查找 ffmpeg：先软件内用户安装目录，再随包 ``tools\\ffmpeg\\ffmpeg.exe``，最后系统 PATH。"""
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    candidates: list[pathlib.Path] = []
+    if local_app:
+        candidates.append(pathlib.Path(local_app) / "omip" / "tools" / "ffmpeg" / "ffmpeg.exe")
+    candidates.append(ROOT / "tools" / "ffmpeg" / "ffmpeg.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
     found = shutil.which("ffmpeg")
     if found:
         return found
-    bundled = ROOT / "tools" / "ffmpeg" / "ffmpeg.exe"
-    if bundled.is_file():
-        return str(bundled)
     return None
 
 
@@ -175,9 +185,64 @@ def inspect(verbose: bool = True) -> dict:
     if ffmpeg is None:
         warnings.append({
             "name": "ffmpeg",
-            "detail": "系统 PATH 与随包 tools/ffmpeg 均未找到 ffmpeg；"
-                      "不阻断启动，但部分音频格式解码会受限。",
+            "detail": "系统 PATH 与软件内工具目录均未找到 ffmpeg；"
+                      "不阻断启动，可在「设置/导出」内一键安装 LGPL 版 FFmpeg。",
         })
+    for opt_name, (opt_spec, opt_desc) in OPTIONAL.items():
+        real_opt, opt_ver = _resolve_distribution(opt_name)
+        if real_opt is None or (opt_ver and not _satisfies(opt_ver, opt_spec)):
+            warnings.append({
+                "name": opt_name,
+                "detail": f"未安装可选增强依赖（不影响启动）：{opt_desc}",
+            })
+
+    gpu_backend = "cpu"
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            gpu_backend = "rocm" if getattr(getattr(torch, "version", None), "hip", None) else "cuda"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            gpu_backend = "xpu"
+    except Exception:  # noqa: BLE001
+        gpu_backend = "cpu"
+
+    legacy_amd_gpu = ""
+    if gpu_backend == "cpu" and os.name == "nt":
+        try:
+            import winreg  # noqa: PLC0415
+
+            adapters: list[str] = []
+            cls_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_key) as root:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as sk:
+                            val, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                            d = str(val or "").strip()
+                            if d:
+                                adapters.append(d)
+                    except OSError:
+                        continue
+            if not any(re.search(r"\b(?:NVIDIA|GeForce|Quadro|TITAN|GTX|RTX)\b", a, re.I) for a in adapters):
+                for a in adapters:
+                    if re.search(r"\b(?:AMD|Radeon)\b", a, re.I) and not re.search(
+                        r"RX\s*7\d{3}|RX\s*9\d{3}|Radeon\s+PRO\s+W7\d{3}|Radeon\s+8[89]0M|Radeon\s+80[56]0S|AI\s*Max",
+                        a,
+                        re.I,
+                    ):
+                        legacy_amd_gpu = a
+                        break
+        except Exception:  # noqa: BLE001
+            legacy_amd_gpu = ""
 
     result = {
         "ok": not problems,
@@ -185,6 +250,8 @@ def inspect(verbose: bool = True) -> dict:
         "python_version": sys.version.split()[0],
         "venv": str(VENV_DIR),
         "venv_python_exists": VENV_PYTHON.is_file(),
+        "gpu_backend": gpu_backend,
+        "legacy_amd_gpu": legacy_amd_gpu,
         "installed_count": len(installed),
         "problems": problems,
         "warnings": warnings,
@@ -207,6 +274,11 @@ def render_human(result: dict) -> str:
         lines.append(f"依赖齐全：已安装并满足版本约束 {result['installed_count']} 项。")
     for warn in result["warnings"]:
         lines.append(f"提示: {warn['name']} - {warn['detail']}")
+    if result.get("gpu_backend") == "cpu" and result.get("legacy_amd_gpu"):
+        lines.append(
+            f"提示: 检测到 AMD RX 6000 或更早显卡（{result['legacy_amd_gpu']}），"
+            "Windows 官方 PyTorch ROCm 7.2 仅支持 RX 7000/9000；通用运行将使用 CPU 模式（配置原生 GGUF 侧车后可启用 Vulkan 加速）。"
+        )
     lines.append(
         "结果：通过（退出码 0）" if result["ok"]
         else f"结果：缺少 {len(result['problems'])} 项依赖（退出码 1）")

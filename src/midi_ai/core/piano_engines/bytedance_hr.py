@@ -28,7 +28,7 @@ from ...config import bytedance_weight_path, torch_zip_integrity
 from ...exceptions import ModelLoadError, TaskCancelled, TranscriptionError
 from ...logging_setup import get_logger
 from ..audio import decode_float
-from ..gpu import empty_cache, is_oom_error, resolve_device
+from ..gpu import empty_cache, is_gpu_device, is_oom_error, resolve_device
 from ..midi_project import MidiControlChange, MidiNote, MidiProject, MidiTrack
 
 log = get_logger("bytedance_hr")
@@ -531,7 +531,7 @@ class ByteDanceHrTranscriber:
         try:
             model = self._mm.load_bytedance_hr(device=device, progress=progress_cb)
         except ModelLoadError as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("ByteDance 加载显存不足，回退 CPU：%s", exc)
                 self._mm.unload("bytedance_hr")
                 empty_cache()
@@ -607,7 +607,7 @@ class ByteDanceHrTranscriber:
         except TaskCancelled:
             raise
         except Exception as exc:
-            if device == "cuda" and is_oom_error(exc):
+            if is_gpu_device(device) and is_oom_error(exc):
                 log.warning("ByteDance CUDA OOM，自动回退 CPU：%s", exc)
                 model = None
                 self._mm.unload("bytedance_hr")

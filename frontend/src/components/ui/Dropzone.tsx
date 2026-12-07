@@ -3,6 +3,7 @@
 import React from "react";
 import { Upload, CheckCircle2, AlertTriangle } from "lucide-react";
 import { WaveLoader } from "./WaveLoader";
+import { useI18n } from "../../i18n";
 
 export interface DropzoneProps {
   onPickFiles: () => void;
@@ -24,9 +25,12 @@ export const Dropzone: React.FC<DropzoneProps> = ({
   errorMessage = null,
   successMessage = null,
   compact = false,
-  title = "拖拽音频文件到此处，或点击导入",
-  subtitle = "支持 MP3 / WAV / FLAC / M4A / OGG（支持多选队列）",
+  title,
+  subtitle,
 }) => {
+  const { t } = useI18n();
+  const displayTitle = title ?? t("drop.title");
+  const displaySubtitle = subtitle ?? t("drop.sub");
   const borderState = errorMessage
     ? "border-status-error bg-status-error/10"
     : successMessage
@@ -69,10 +73,10 @@ export const Dropzone: React.FC<DropzoneProps> = ({
         </div>
         <div className="min-w-0 flex-1">
           <div className={`${compact ? "text-[12px]" : "text-[14px]"} font-medium text-ink-primary truncate`}>
-            {loading ? "正在解码音频元数据..." : errorMessage || successMessage || title}
+            {loading ? t("drop.loading") : errorMessage || successMessage || displayTitle}
           </div>
           {!compact ? (
-            <div className="mt-1 text-[12px] text-ink-secondary truncate">{subtitle}</div>
+            <div className="mt-1 text-[12px] text-ink-secondary truncate">{displaySubtitle}</div>
           ) : null}
         </div>
       </div>

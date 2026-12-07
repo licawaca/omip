@@ -241,27 +241,51 @@ def test_stem_waveforms() -> None:
 
 
 def test_in_use_protection() -> None:
+    from unittest import mock  # noqa: PLC0415
+
     ensure_dirs()
     in_use_clear()
-    cache_file = CACHE_DIR / "tmp" / "_in_use_probe.wav"
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_bytes(b"RIFF" + b"\x00" * 100)
+    with tempfile.TemporaryDirectory(prefix="omip_in_use_") as td:
+        td_path = pathlib.Path(td)
+        tmp_cache = td_path / "cache"
+        tmp_out = td_path / "output"
+        tmp_cache.mkdir(parents=True, exist_ok=True)
+        tmp_out.mkdir(parents=True, exist_ok=True)
+        cache_file = tmp_cache / "tmp" / "_in_use_probe.wav"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_bytes(b"RIFF" + b"\x00" * 100)
 
-    report = clean_cache(min_age_seconds=0)
-    assert not cache_file.exists(), "未登记的可再生缓存应被清理（确认清理生效）"
+        with mock.patch("midi_ai.core.cache.CACHE_DIR", tmp_cache):
+            report = clean_cache(
+                output_dir=tmp_out,
+                categories=["decode"],
+                min_age_seconds=0,
+                protect_active_session=False,
+            )
+            assert not cache_file.exists(), "未登记的可再生缓存应被清理（确认清理生效）"
 
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_bytes(b"RIFF" + b"\x00" * 100)
-    key = register(cache_file)
-    try:
-        report = clean_cache(min_age_seconds=0)
-        assert cache_file.exists(), f"in_use 登记中的文件被误删：{report.skipped}"
-        assert any("_in_use_probe" in p for p, _r in report.skipped), report.skipped
-    finally:
-        unregister(key)
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(b"RIFF" + b"\x00" * 100)
+            key = register(cache_file)
+            try:
+                report = clean_cache(
+                    output_dir=tmp_out,
+                    categories=["decode"],
+                    min_age_seconds=0,
+                    protect_active_session=False,
+                )
+                assert cache_file.exists(), f"in_use 登记中的文件被误删：{report.skipped}"
+                assert any("_in_use_probe" in p for p, _r in report.skipped), report.skipped
+            finally:
+                unregister(key)
 
-    report = clean_cache(min_age_seconds=0)
-    assert not cache_file.exists(), "解除登记后应可清理"
+            report = clean_cache(
+                output_dir=tmp_out,
+                categories=["decode"],
+                min_age_seconds=0,
+                protect_active_session=False,
+            )
+            assert not cache_file.exists(), "解除登记后应可清理"
     print("  in_use 登记保护正在使用的缓存文件：PASS")
 
     assert TASK_DIR.exists(), "任务工作目录应已创建"

@@ -12,8 +12,10 @@
 #     无 NVIDIA 独显：纯 CPU wheel
 # - transkun 建议以 --no-deps 安装并配合下方子依赖，
 #   详见 bootstrap\check_env.py 与 bootstrap\setup.ps1。
-# - ffmpeg 是外部程序，不通过 pip 安装：Windows 将 ffmpeg.exe 加入系统 PATH，
-#   或放于仓库 tools\ffmpeg\ 供本地开发使用。
+#   - ffmpeg 是外部程序，不通过 pip 安装：可在软件内一键下载合规 LGPL 版，
+#     Windows 也可将 ffmpeg.exe 加入系统 PATH，或放于仓库 tools\ffmpeg\。
+#   - beat_this 为可选 AI 节拍追踪增强包（pip install --no-deps beat-this），
+#     未安装时软件自动回退到 librosa 与 MIDI 节拍估计。
 
 # ── 图像处理（图标/预览辅助，PySide6 已于 v1.0.0 退场）───────────────
 pillow>=10.0

@@ -23,23 +23,34 @@ CORE_TESTS = [
     "tests/test_v1_aria_and_float32.py",
     "tests/test_v1_roformer_and_separation.py",
     "tests/test_v1_piano_engines.py",
+    "tests/test_v1_3_roformer_upgrade_and_bugfixes.py",
+    "tests/test_v1_4_upgrades.py",
+    "tests/test_v1_6_advisor_eta_repair.py",
+    "tests/test_v1_8_installer_and_gpu.py",
     "tests/test_v1_updater.py",
     "tests/test_p0_accuracy.py",
     "tests/test_p0_cache.py",
     "tests/test_p0_quality.py",
-    "tests/test_p0_playback.py",
     "tests/test_p2_bpm.py",
-    "tests/test_p2_state_cache.py",
     "tests/test_p7_gpu_fallback.py",
     "tests/test_p9_download_resume.py",
     "tests/test_p13_parallel_download.py",
-    # 注：test_p6_icon_assets (依赖 csc /win32icon 与 PySide6 setWindowIcon) 与
-    # test_p8_render_subprocess (硬编码旧 MAX_POLYPHONY=96 与 Qt RenderBridge)
-    # 已由 test_v1_midi_cc64_and_render.py 及 src-tauri 构建校验替代。
+    # 注：PySide6 / Qt 已于 v1.0.x 全面清零退场，对应纯 Python 核心与工作台测试已迁移至
+    # test_v1_midi_cc64_and_render.py、test_v1_audit_fixes.py 及 test_v1_xray_and_editor.py。
 ]
 
 SERVER_TESTS = [
     "tests/test_v1_server_and_task_runner.py",
+    "tests/test_v1_audit_fixes.py",
+    "tests/test_v1_xray_and_editor.py",
+    "tests/test_v1_m2_play_and_export.py",
+    "tests/test_v1_m3_multitrack_batch_ffmpeg.py",
+    "tests/test_v1_m4_gguf_sidecar.py",
+    "tests/test_v1_1_audit_and_features.py",
+    "tests/test_v1_2_bugfixes_and_models.py",
+    "tests/test_v1_5_ux_and_cleanup.py",
+    "tests/test_v1_7_roll_score_polish.py",
+    "tests/test_v1_e2e_update_and_resilience.py",
 ]
 
 BANNED_FRONTEND_PATTERNS = [

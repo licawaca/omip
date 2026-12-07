@@ -5,6 +5,7 @@
 
 interface WebAudioEntry {
   ctx: AudioContext;
+  sourceNode: MediaElementAudioSourceNode;
   gainNode: GainNode;
   logicalVol: number;
 }
@@ -90,6 +91,7 @@ export function attachAudioElement(
     el.volume = 1;
     const entry: WebAudioEntry = {
       ctx: bus.ctx,
+      sourceNode: src,
       gainNode,
       logicalVol: startVol,
     };
@@ -98,6 +100,25 @@ export function attachAudioElement(
   } catch {
     failedAttach.add(el);
     return null;
+  }
+}
+
+export function detachAudioElement(el: HTMLAudioElement | null | undefined): void {
+  if (!el) return;
+  cancelAudioRamp(el);
+  const entry = audioEntries.get(el);
+  if (entry) {
+    try {
+      entry.sourceNode.disconnect();
+    } catch {
+      // ignore disconnect errors on torn-down media nodes
+    }
+    try {
+      entry.gainNode.disconnect();
+    } catch {
+      // ignore disconnect errors on torn-down gain nodes
+    }
+    audioEntries.delete(el);
   }
 }
 

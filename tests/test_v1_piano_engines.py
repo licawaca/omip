@@ -556,6 +556,7 @@ def main() -> None:
         test_ensemble_pro_preserves_short_staccato_and_high_melody()
         test_ensemble_pro_rejects_decay_ghosts_suboctave_bleed_and_stuck_end()
         test_postprocess_drops_ultra_weak_ghost_keeps_vel18()
+        test_muscriptor_large_repair_keeps_large_source_tag()
     finally:
         config.save_app_settings(old_settings)
 
@@ -854,6 +855,51 @@ def test_postprocess_drops_ultra_weak_ghost_keeps_vel18() -> None:
     pitches = [n.pitch for n in out.tracks[0].notes]
     assert 64 not in pitches, f"vel=5 短鬼音应被滤除: {out.tracks[0].notes}"
     assert 67 in pitches, f"vel=18 真实弱音应保留: {out.tracks[0].notes}"
+
+
+def test_muscriptor_large_repair_keeps_large_source_tag() -> None:
+    """校验 MuScriptorLargeTranscriber 健康修复空轨回退时保留 muscriptor_large 来源标签。"""
+    import tempfile  # noqa: PLC0415
+    import midi_ai.core.piano_engines.muscriptor_engine as me  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+
+    t_axis = torch.arange(5 * 16000, dtype=torch.float32) / 16000.0
+    loud_wav = (0.25 * torch.sin(2.0 * 3.1415926 * 440.0 * t_axis)).unsqueeze(0)
+
+    def _empty_mid() -> bytes:
+        p = me.MidiProject(tracks=[])
+        with tempfile.TemporaryDirectory() as td:
+            mp = pathlib.Path(td) / "e.mid"
+            p.save(mp)
+            return mp.read_bytes()
+
+    def _healthy_mid() -> bytes:
+        notes = [me.MidiNote(start=t, end=t + 0.15, pitch=60, velocity=85) for t in (0.2, 1.2, 2.2, 3.2, 4.2)]
+        p = me.MidiProject(tracks=[me.MidiTrack(name="Piano", notes=notes)])
+        with tempfile.TemporaryDirectory() as td:
+            mp = pathlib.Path(td) / "h.mid"
+            p.save(mp)
+            return mp.read_bytes()
+
+    class _MockLarge:
+        def _load_wav(self, _src, _sr):
+            return loud_wav
+
+        def transcribe(self, _src, instruments=None):
+            yield ("sub", 1)
+
+        def events_to_midi_bytes(self, _ev):
+            return _healthy_mid()
+
+    repaired = me.MuScriptorLargeTranscriber._repair_unhealthy_chunks(
+        _MockLarge(),
+        pathlib.Path("nonexistent_large.wav"),
+        _empty_mid(),
+        [0.0],
+        instruments=["acoustic_piano"],
+    )
+    assert repaired is not None and repaired.tracks
+    assert repaired.tracks[0].source == "muscriptor_large", f"source 应为 muscriptor_large: {repaired.tracks[0].source}"
 
 
 if __name__ == "__main__":
