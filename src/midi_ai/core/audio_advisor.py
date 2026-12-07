@@ -17,7 +17,7 @@ from .audio import decode_float
 
 log = get_logger("audio_advisor")
 
-ADVISOR_SCHEMA_VERSION = 4
+ADVISOR_SCHEMA_VERSION = 5
 
 _ALL_READY_CHECK_KEYS: dict[str, tuple[str, ...]] = {
     "demucs": ("demucs",),
@@ -52,14 +52,14 @@ def _advisor_cache_path(audio_path: pathlib.Path) -> pathlib.Path | None:
     return CACHE_DIR / "audio_advisor" / f"{digest}.json"
 
 
-def _sample_representative_windows(arr: np.ndarray, sr: int, max_win_sec: float = 8.0) -> np.ndarray:
-    """从整曲抽取最多 3 段 8 秒代表窗口（18%、50%、78%），控制总计算量在 ~0.5 秒内。"""
+def _sample_representative_windows(arr: np.ndarray, sr: int, max_win_sec: float = 5.0) -> np.ndarray:
+    """从整曲抽取最多 5 段 5 秒代表窗口（15%、35%、55%、72%、88%），防止前/尾奏短时独奏掩盖中段伴奏。"""
     win_samples = int(max(sr * 2, round(max_win_sec * sr)))
     total = int(arr.shape[0])
-    if total <= int(win_samples * 3.1):
+    if total <= int(win_samples * 5.1):
         return arr
     chunks: list[np.ndarray] = []
-    for ratio in (0.18, 0.50, 0.78):
+    for ratio in (0.15, 0.35, 0.55, 0.72, 0.88):
         center = int(total * ratio)
         start = max(0, min(total - win_samples, center - win_samples // 2))
         chunks.append(arr[start : start + win_samples])
@@ -106,6 +106,9 @@ def diagnose_audio_for_recommendation(
                 "vocal_mid_ratio": 0.0,
                 "reverb_tail_score": 0.0,
                 "sub_bass_ratio": 0.0,
+                "deep_sub_ratio": 0.0,
+                "floor_ratio": 0.0,
+                "spectral_flatness_p90": 0.0,
             },
         }
         return result
@@ -119,6 +122,9 @@ def diagnose_audio_for_recommendation(
     vocal_mid_ratio = 0.0
     reverb_tail_score = 0.0
     sub_bass_ratio = 0.0
+    deep_sub_ratio = 0.0
+    floor_ratio = 0.0
+    spectral_flatness_p90 = 0.0
 
     try:
         import librosa  # noqa: PLC0415
@@ -132,9 +138,15 @@ def diagnose_audio_for_recommendation(
 
         freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
         sub_mask = freqs < 110.0
+        deep_sub_mask = freqs < 80.0
         vocal_mask = (freqs >= 300.0) & (freqs <= 3200.0)
         sub_bass_ratio = float(np.sum(power[sub_mask, :]) / total_power)
+        deep_sub_ratio = float(np.sum(power[deep_sub_mask, :]) / total_power)
         vocal_mid_ratio = float(np.sum(power[vocal_mask, :]) / total_power)
+
+        flat_frames = librosa.feature.spectral_flatness(S=mag)[0]
+        if flat_frames.size:
+            spectral_flatness_p90 = float(np.percentile(flat_frames, 90))
 
         # HPSS 区分打击乐瞬态与持续谐波
         harm_spec, perc_spec = librosa.decompose.hpss(mag, margin=(1.4, 2.2))
@@ -163,34 +175,54 @@ def diagnose_audio_for_recommendation(
         freqs = np.fft.rfftfreq(frame_len, d=1.0 / sr)
         tot = float(np.sum(power)) + 1e-9
         sub_bass_ratio = float(np.sum(power[:, freqs < 110.0]) / tot)
+        deep_sub_ratio = float(np.sum(power[:, freqs < 80.0]) / tot)
         vocal_mid_ratio = float(np.sum(power[:, (freqs >= 300.0) & (freqs <= 3200.0)]) / tot)
         frame_rms = np.sqrt(np.mean(mat * mat, axis=1))
         flux = np.maximum(0.0, np.diff(frame_rms))
         percussive_ratio = float(min(1.0, np.sum(flux) / max(float(np.sum(frame_rms)), 1e-6) * 1.4))
         p15 = float(np.percentile(frame_rms, 15))
         p90 = float(np.percentile(frame_rms, 90))
-        reverb_tail_score = float(min(1.0, p15 / max(p90, 1e-6)))
+        floor_ratio = p15 / max(p90, 1e-6)
+        reverb_tail_score = float(min(1.0, floor_ratio))
+        geom = np.exp(np.mean(np.log(np.maximum(spec, 1e-9)), axis=1))
+        arith = np.maximum(np.mean(spec, axis=1), 1e-9)
+        spectral_flatness_p90 = float(np.percentile(geom / arith, 90))
 
-    # 综合场景判别（优先级：大混响 -> 纯钢琴 -> 厚混音重人声 -> 流行混音）
+    # 综合场景判别（优先级：大混响 -> 严格纯钢琴独奏 -> 厚混音重人声 -> 流行/伴奏混音）
     is_live_reverb = (
         reverb_tail_score >= 0.62
         or (reverb_tail_score >= 0.44 and percussive_ratio < 0.28 and sub_bass_ratio < 0.16)
+    )
+    is_clean_solo = (
+        percussive_ratio < 0.12
+        and sub_bass_ratio < 0.10
+        and deep_sub_ratio < 0.035
+        and reverb_tail_score < 0.35
+        and floor_ratio < 0.27
+        and (
+            spectral_flatness_p90 < 0.0015
+            or (sub_bass_ratio < 0.07 and deep_sub_ratio < 0.015 and floor_ratio < 0.26)
+        )
     )
     if is_live_reverb:
         scene = "live_reverb"
         confidence = round(min(0.95, 0.64 + (reverb_tail_score - 0.44) * 0.6), 2)
         reason_code = "heavy_reverb_tail"
-    elif percussive_ratio < 0.20 and sub_bass_ratio < 0.22 and reverb_tail_score < 0.41:
+    elif is_clean_solo:
         scene = "solo_piano"
-        confidence = round(min(0.94, 0.72 + (0.20 - percussive_ratio) * 0.6), 2)
+        confidence = round(min(0.94, 0.72 + (0.12 - percussive_ratio) * 0.8), 2)
         reason_code = "clean_harmonic_solo"
-    elif vocal_mid_ratio >= 0.46 and (percussive_ratio >= 0.16 or sub_bass_ratio >= 0.22):
+    elif vocal_mid_ratio >= 0.46 and (
+        percussive_ratio >= 0.16
+        or sub_bass_ratio >= 0.22
+        or (sub_bass_ratio >= 0.14 and spectral_flatness_p90 >= 0.015)
+    ):
         scene = "dense_vocal_mix"
         confidence = round(min(0.92, 0.65 + (vocal_mid_ratio - 0.46) * 0.8), 2)
         reason_code = "dense_vocal_mid"
     else:
         scene = "pop_mix"
-        confidence = round(min(0.90, 0.66 + percussive_ratio * 0.35), 2)
+        confidence = round(min(0.90, 0.66 + max(percussive_ratio, sub_bass_ratio) * 0.45), 2)
         reason_code = "balanced_multi_instrument"
 
     result = {
@@ -203,6 +235,9 @@ def diagnose_audio_for_recommendation(
             "vocal_mid_ratio": round(vocal_mid_ratio, 4),
             "reverb_tail_score": round(reverb_tail_score, 4),
             "sub_bass_ratio": round(sub_bass_ratio, 4),
+            "deep_sub_ratio": round(deep_sub_ratio, 4),
+            "floor_ratio": round(floor_ratio, 4),
+            "spectral_flatness_p90": round(spectral_flatness_p90, 5),
         },
     }
 

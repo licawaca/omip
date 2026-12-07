@@ -19,7 +19,7 @@ Local Windows Desktop Studio for Audio-to-MIDI, Stem Separation, and Piano Trans
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[Download Installer (v1.1.0)](https://github.com/licawaca/omip/releases/download/v1.1.0/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [What's New in v1.1.0](#whats-new-in-v110) · [Installation](#installation) · [Models](#models) · [FAQ](#faq) · [Developer Guide](#developer-guide) · [License](#license)
+[Download Installer (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [What's New in v1.1.1](#whats-new-in-v111) · [Installation](#installation) · [Models](#models) · [FAQ](#faq) · [Developer Guide](#developer-guide) · [License](#license)
 
 </div>
 
@@ -32,7 +32,23 @@ Local Windows Desktop Studio for Audio-to-MIDI, Stem Separation, and Piano Trans
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.1.1
+
+- **Piano-Roll Zoom Slider & Color Legend**:
+  - A new **horizontal zoom slider** in the roll toolbar zooms continuously from 1x to the maximum around the playhead (or viewport centre), while the existing Ctrl+wheel deep zoom still works;
+  - A new **Legend** button (hover or click) explains every roll color at a glance — blue verified notes, amber outline for low-consensus notes, bright yellow for region-repair additions, red dashed boxes for suspected missed notes, and red-outlined likely ghosts — plus richer hover tooltips (pitch, time range, track name and track colour).
+- **Unified Track Colour with Legacy Normalization**: The default track colour moves from grey `#8e8e98` to brand blue `#5b9dff`; when older projects and sessions load, legacy grey track colours are ignored so the roll no longer turns into a grey slab.
+- **Hand-Render Mode Reset Fix**: Re-rendering, local re-transcription and session restore now force `both`, fixing the case where a previous right-hand/left-hand-only render left new notes playing (or missing) on one hand only.
+- **AI Audio Advisor schema v5 (accompaniment mixes no longer pass as solo piano)**:
+  - Representative sampling changes from 3 × 8 s to **5 × 5 s windows (15% / 35% / 55% / 72% / 88%)**, so short intro/outro solo passages can no longer hide an accompaniment in the middle;
+  - Adds **deep_sub_ratio (<80 Hz)**, **floor_ratio (P15/P90 level floor)** and **spectral_flatness_p90**; "clean solo piano" now requires every cue (percussiveness, sub-bass, reverb tail, spectral flatness) to agree, so piano tracks with bass beds or string pads route through two-stage separation instead of direct transcription.
+- **Ensemble Ultra 4-Model Ghost Cleanup**: Weak 2/4 ties that lack the `transkun` + `bytedance_hr` physical-onset pair now pass a relative-energy plus local harmonic-SNR review, and weak octave ghosts sitting one octave above a ≥3-vote fundamental are dropped; single-model candidates in Ultra require velocity ≥ 34 with a raised threshold for weak priors.
+- **Finer GGUF Model-Card State**: When GGUF weights are downloaded but `omip-muscriptor-gguf.exe` is missing, the card shows a "Weights OK · No Binary" warning badge plus an inline hint (NVIDIA users can run the PyTorch MuScriptor Large / Medium build without compiling the Vulkan binary).
+- **Cleaner Preset Picker**: The 6 workflow presets now use the same colour dots as the model legend, and only show an `n/m` counter while dependencies are still missing.
+
+Regression coverage added for stale `hand_render_mode="right"` session restore, legacy `#8e8e98` track colours, 4-model weak single-vote ghosts, and accompaniment mixes staying out of `solo_piano`; `tools/check_i18n.py` reports 5 locales × 750 keys with 100% placeholder parity.
+
+## v1.1.0 Feature Highlights
 
 - **Full-Stack 5-Language Localization (Simplified Chinese / English / Traditional Chinese / Japanese / Russian)**:
   - Complete localization across the React web UI (735 keys), Windows Inno Setup wizard (auto-selects OS UI language with manual switcher), `setup.ps1` bootstrap output, and Tauri system tray & native dialogs;
@@ -57,7 +73,7 @@ Local Windows Desktop Studio for Audio-to-MIDI, Stem Separation, and Piano Trans
 
 ### Setup Steps
 
-1. Download **`omip_Setup.exe`** (`v1.1.0`, ~32.1 MB) from [Releases](https://github.com/licawaca/omip/releases/latest).
+1. Download **`omip_Setup.exe`** (`v1.1.1`, ~32.1 MB) from [Releases](https://github.com/licawaca/omip/releases/latest).
 2. Run the installer and pick your preferred language (**简体中文 / English / 繁體中文 / 日本語 / Русский**):
    - Default install path is `%LOCALAPPDATA%\Programs\omip` (no admin rights required). Existing installations are detected via registry for lossless in-place upgrades.
    - The wizard inspects your GPU and Windows version to pre-select a PyTorch profile (editable):

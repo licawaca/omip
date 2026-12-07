@@ -15,6 +15,7 @@ export interface WorkflowPreset {
     | "low_spec_fast";
   title: string;
   badge: string;
+  dotColor: string;
   subtitle: string;
   workflowMode: WorkflowMode;
   sepModelKey: string;
@@ -35,6 +36,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "solo_piano_max",
     title: "纯钢琴独奏 · 最高精度",
     badge: "S 旗舰",
+    dotColor: "#f5c451",
     subtitle: "跳过分轨直接以原曲高动态 float32 转写，守住古典与独奏极弱音和踏板细节",
     workflowMode: "direct_orig",
     sepModelKey: "bs_roformer_hyperace_2stage",
@@ -50,6 +52,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "pop_anime_piano",
     title: "流行 / 动漫混音扒钢琴",
     badge: "日常主力",
+    dotColor: "#5b9dff",
     subtitle: "HyperACE 两阶段超净 6 轨析出干琴音色，再经三模型极精共识融合消除鬼音",
     workflowMode: "stem_first",
     sepModelKey: "bs_roformer_hyperace_2stage",
@@ -69,6 +72,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "dense_mix_piano",
     title: "难啃厚混音 / 人声重压",
     badge: "强抗串音",
+    dotColor: "#a78bfa",
     subtitle: "启用 Resurrection 伴奏专精一阶段深剥人声与厚和声，保留更多清晰钢琴击键瞬态",
     workflowMode: "stem_first",
     sepModelKey: "bs_roformer_resurrection_2stage",
@@ -88,6 +92,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "multi_instrument",
     title: "多乐器歌曲 → 直转钢琴谱",
     badge: "整曲压钢琴",
+    dotColor: "#fb923c",
     subtitle: "不拆轨直接把整首歌主旋律与各乐器伴奏合编为单轨钢琴 MIDI，兼顾人声与伴奏织体",
     workflowMode: "direct_orig",
     sepModelKey: "bs_roformer_hyperace_2stage",
@@ -102,6 +107,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "live_reverb",
     title: "Live 现场 / 大混响实录",
     badge: "去混响开",
+    dotColor: "#2dd4bf",
     subtitle: "分轨前自动开启 Mel-Band RoFormer 物理级收干混响，解决演奏大厅音符粘连",
     workflowMode: "stem_first",
     sepModelKey: "bs_roformer_hyperace_2stage",
@@ -121,6 +127,7 @@ export const WORKFLOW_PRESETS: WorkflowPreset[] = [
     id: "low_spec_fast",
     title: "轻量低配 / 极速预览",
     badge: "CPU 友好",
+    dotColor: "#94a3b8",
     subtitle: "体积最小、显存压力最低的 Demucs + Transkun 组合，老机器也可顺畅预览全曲",
     workflowMode: "stem_first",
     sepModelKey: "demucs",

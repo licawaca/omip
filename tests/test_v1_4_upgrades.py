@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import pathlib
 import sys
@@ -190,6 +191,19 @@ def test_hand_render_3slot_cache_and_invalidation() -> None:
             re_entry = app_re.state.omip.songs[song_id]
             assert set(re_entry.rendered_wav_by_mode.keys()) == {"both", "right", "left"}
             assert re_entry.hand_render_mode == "both"
+            # 即使磁盘会话残留 hand_render_mode="right"，重启恢复也应自动复位为 "both" 防丢左手
+            sess_raw = json.loads(sess_file.read_text(encoding="utf-8"))
+            sess_raw["songs"][0]["hand_render_mode"] = "right"
+            sess_file.write_text(json.dumps(sess_raw, ensure_ascii=False), encoding="utf-8")
+            runner_re2 = TaskRunner()
+            app_re2 = create_app(
+                token="tok-v14-re2",
+                task_runner=runner_re2,
+                persist_session=True,
+                session_path=sess_file,
+            )
+            assert app_re2.state.omip.songs[song_id].hand_render_mode == "both"
+            runner_re2.stop()
             r_re_hit = client_re.post(
                 f"/api/songs/{song_id}/render",
                 headers=hdr_re,
@@ -373,6 +387,40 @@ def test_ensemble_pro_v2_and_ultra_isolation() -> None:
         ens_mod.find_model_weight = orig_find
         ms_eng._is_muscriptor_package_installed = orig_ms_ok
         gguf_eng.get_muscriptor_gguf_status = orig_gguf_st
+
+    # 6) 轨色防灰回归：Ensemble 输出轨色必须为 #5b9dff，且 load_project_with_meta 自动忽略历史 #8e8e98
+    assert fused_pro.tracks[0].color == "#5b9dff"
+    assert fused_ultra.tracks[0].color == "#5b9dff"
+    with tempfile.TemporaryDirectory(prefix="omip_v14_grayfix_") as td:
+        from midi_ai.server import session_store as ss_mod
+
+        mid_p = pathlib.Path(td) / "legacy.mid"
+        fused_pro.save(mid_p)
+        meta_p = ss_mod._meta_sidecar_path(mid_p)
+        meta_p.write_text('{"tracks":[[[3,1.0]]],"track_colors":["#8e8e98"]}', encoding="utf-8")
+        reloaded = ss_mod.load_project_with_meta(mid_p)
+        assert reloaded.tracks[0].color == "#5b9dff", f"历史灰轨色未清除：{reloaded.tracks[0].color}"
+
+    # 7) 四模型 Ensemble Ultra 拦截弱 1/4 单票杂音，保留 4/4 共识真音
+    sr_u = 16000
+    t_u = np.linspace(0.0, 1.5, int(sr_u * 1.5), endpoint=False, dtype=np.float32)
+    wave_u = (np.exp(-4.0 * np.maximum(0.0, t_u - 0.3)) * (t_u >= 0.3) * 0.45 * np.sin(2 * np.pi * 440.0 * t_u)).astype(np.float32)
+    true_a4 = MidiNote(0.30, 0.75, 69, 88)
+    ghost_ms = MidiNote(1.10, 1.35, 81, 30)  # 静音尾段弱 1/4 单票杂音
+    u4 = ens_mod.fuse_piano_projects(
+        {
+            "transkun": MidiProject(tracks=[MidiTrack(name="P", notes=[true_a4])]),
+            "aria_amt": MidiProject(tracks=[MidiTrack(name="P", notes=[true_a4])]),
+            "bytedance_hr": MidiProject(tracks=[MidiTrack(name="P", notes=[true_a4])]),
+            "muscriptor_large": MidiProject(tracks=[MidiTrack(name="P", notes=[true_a4, ghost_ms])]),
+        },
+        audio_mono=wave_u,
+        sample_rate=sr_u,
+        source_name="ensemble_ultra",
+        project_name="Ensemble Ultra",
+    )
+    assert [n.pitch for n in u4.tracks[0].notes] == [69]
+    assert u4.tracks[0].color == "#5b9dff"
 
 
 def test_playable_61_key_rename_and_alias() -> None:

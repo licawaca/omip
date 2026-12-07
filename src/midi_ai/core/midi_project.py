@@ -132,7 +132,7 @@ class MidiTrack:
     program: int = 0
     is_drum: bool = False
     source: str = ""
-    color: str = "#8e8e98"
+    color: str = "#5b9dff"
 
     @property
     def duration(self) -> float:
@@ -445,7 +445,7 @@ class MidiProject:
 
     def merge_all(self, name: str = "合并") -> MidiTrack:
         """把所有音轨合并成一条（保留全部音符与 CC64/CC66/CC67 踏板控制事件）。"""
-        merged = MidiTrack(name=name, program=0, source="merged")
+        merged = MidiTrack(name=name, program=0, source="merged", color="#5b9dff")
         for tr in self.tracks:
             merged.notes.extend(
                 MidiNote(

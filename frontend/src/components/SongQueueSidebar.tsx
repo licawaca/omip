@@ -653,10 +653,8 @@ export const SongQueueSidebar: React.FC<SongQueueSidebarProps> = ({
                   value: preset.id,
                   label: t(`preset.${preset.id}.title` as MessageKey),
                   hint: t(`preset.${preset.id}.sub` as MessageKey),
-                  badge: ev.allReady ? "✓" : `${ev.readyCount}/${ev.totalCount}`,
-                  badgeColor: ev.allReady ? "var(--color-status-success)" : "var(--color-status-warning)",
-                  badgeBg: ev.allReady ? "rgba(52, 211, 153, 0.14)" : "rgba(245, 196, 81, 0.14)",
-                  badgeBorder: ev.allReady ? "rgba(52, 211, 153, 0.35)" : "rgba(245, 196, 81, 0.35)",
+                  dotColor: preset.dotColor,
+                  statusBadge: ev.allReady ? undefined : `${ev.readyCount}/${ev.totalCount}`,
                 };
               })}
               onChange={(val) => {

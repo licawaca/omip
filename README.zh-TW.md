@@ -19,7 +19,7 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[下載安裝包 (v1.1.0)](https://github.com/licawaca/omip/releases/download/v1.1.0/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.0 新功能](#v110-新增功能與亮點) · [安裝與使用](#安裝與使用) · [模型與下載](#模型與下載) · [常見問題](#常見問題) · [開發者指南](#開發者指南) · [授權條款](#授權條款)
+[下載安裝包 (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.1 更新內容](#v111-更新內容) · [安裝與使用](#安裝與使用) · [模型與下載](#模型與下載) · [常見問題](#常見問題) · [開發者指南](#開發者指南) · [授權條款](#授權條款)
 
 </div>
 
@@ -32,7 +32,23 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 
 ---
 
-## v1.1.0 新增功能與亮點
+## v1.1.1 更新內容
+
+- **鋼琴捲簾縮放滑軌與顏色圖例**：
+  - 工具列新增**橫向縮放滑軌**，以播放頭（或視窗中心）為錨點無段放大 1x → 最大倍率，拖動即縮放，原有 Ctrl+滾輪高倍縮放同樣保留；
+  - 新增**「圖例」按鈕**（懸停或點擊展開），一次說明捲簾配色：藍色正常音符、黃框存疑音、亮黃重扒新增音、紅色虛線疑似漏音、紅框高危鬼音，並強化滑鼠懸停提示（音高／時間區間／所屬軌與軌色）。
+- **軌色統一與歷史工程歸一化**：預設軌色由灰 `#8e8e98` 改為品牌藍 `#5b9dff`，載入舊工程與工作階段時自動忽略歷史灰色軌色，避免整條捲簾連同音符一起發灰難辨。
+- **雙手渲染模式復位修正**：重新渲染、局部重扒與工作階段還原時強制回到 `both`，修復「上次切換過單右手／單左手後，重扒後的新音符仍只渲染單手，導致左手聲部遺失或新音符聽不到」。
+- **AI 聲學健檢 schema v5（伴奏混音不再誤判純鋼琴）**：
+  - 代表視窗由 3 段 8 秒改為 **5 段 5 秒（15% / 35% / 55% / 72% / 88%）**，避免前奏與尾奏的短時獨奏掩蓋中段伴奏；
+  - 新增 **deep_sub_ratio（<80 Hz）**、**floor_ratio（P15/P90 電平底比）** 與 **spectral_flatness_p90** 三項特徵，「純鋼琴獨奏」改為多項聯合判定，帶貝斯鋪底／弦樂墊的鋼琴曲會自動改走兩階段分軌。
+- **Ensemble Ultra 四模型鬼音二次淨化**：對僅 2/4 平票且不含 `transkun` + `bytedance_hr` 雙物理起音核心的弱組合，追加相對能量＋局部諧波 SNR 聲學複核，並過濾已由 ≥3 票確認的基音上方一個八度的弱泛音鬼影。
+- **模型中心 GGUF 狀態細分**：GGUF 權重已下載但缺少 `omip-muscriptor-gguf.exe` 時，模型卡顯示「權重已下 · 缺運行程序」黃色徽章與行內提示（N 卡可直接改用 PyTorch 版 MuScriptor Large / Medium）。
+- **場景預設選擇器視覺收斂**：6 套工作流預設下拉改用與模型圖例一致的圓點色標，僅在相依項目未全部就緒時顯示 `n/m` 計數。
+
+回歸覆蓋：磁碟工作階段殘留 `hand_render_mode="right"` 的還原復位、歷史 `#8e8e98` 灰軌色歸一化、四模型弱單票鬼音攔截、帶伴奏混音不判 `solo_piano`；`tools/check_i18n.py` 回報五語言 750 詞條佔位符 100% 對齊。
+
+## v1.1.0 版本亮點回顧
 
 - **5 語言全端原生支援（簡中 / English / 繁體中文 / 日本語 / Русский）**：
   - 軟體 Web 工作台（5 語言 × 735 詞條）、Windows 安裝精靈（依系統語言自動預選並支援切換）、`setup.ps1` 部署腳本與 Tauri 系統匣/原生效應對話框全面在地化；
@@ -54,7 +70,7 @@ Windows 桌面端音訊轉 MIDI、音源分離與鋼琴扒譜工作室（Audio t
 
 ## 安裝與使用
 
-1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下載 **`omip_Setup.exe`**（v1.1.0，約 32.1 MB）。
+1. 前往 [Releases](https://github.com/licawaca/omip/releases/latest) 下載 **`omip_Setup.exe`**（v1.1.1，約 32.1 MB）。
 2. 執行安裝精靈（可選 简体中文 / English / 繁體中文 / 日本語 / Русский）：
    - 首次預設安裝於 `%LOCALAPPDATA%\Programs\omip`（免系統管理員權限）；舊版或同版重裝將自動讀取登錄檔路徑進行無損覆蓋。
    - 依系統版本與顯示卡自動預選檔位：

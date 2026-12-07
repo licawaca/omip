@@ -629,6 +629,7 @@ class ByteDanceHrTranscriber:
             control_changes=ccs,
             program=0,
             source=self.key,
+            color="#5b9dff",
         )
         track.sort()
         project = MidiProject(tracks=[track], name=out.stem)

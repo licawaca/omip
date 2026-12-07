@@ -49,9 +49,19 @@ def test_audio_advisor_scenes_cache_and_hardware_plans() -> None:
         _write_pcm_wav(solo_wav, solo, sr)
 
         d1 = audio_advisor.diagnose_audio_for_recommendation(solo_wav, use_cache=True)
+        assert audio_advisor.ADVISOR_SCHEMA_VERSION >= 5
         assert d1["scene"] == "solo_piano", f"纯钢琴样音被误判为 {d1}"
         d1_cached = audio_advisor.diagnose_audio_for_recommendation(solo_wav, use_cache=True)
         assert d1_cached == d1
+
+        # 1b) 含持续低音贝斯 + 铺底弦乐的钢琴混音（模拟《诀别书》类带伴奏曲目）：必须走分轨，不得判 solo_piano
+        rng_adv = np.random.default_rng(7)
+        bg_mix = solo + 0.28 * np.sin(2 * np.pi * 62.0 * t) + 0.16 * np.sin(2 * np.pi * 220.0 * t)
+        bg_mix += rng_adv.normal(0.0, 0.025, size=t.size).astype(np.float32)
+        bg_wav = td_p / "accompaniment_mix.wav"
+        _write_pcm_wav(bg_wav, bg_mix, sr)
+        d_bg = audio_advisor.diagnose_audio_for_recommendation(bg_wav, use_cache=False)
+        assert d_bg["scene"] != "solo_piano", f"带伴奏样音不应跳过分轨直转：{d_bg}"
 
         # 2) 大混响现场样音：高连续电平底噪拖尾 + 低瞬态脉冲
         reverb = (

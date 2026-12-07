@@ -450,6 +450,9 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
 
     const tier = getModelTier(m.key, m.tier, locale);
     const isHighlighted = flashingKey === m.key;
+    const isGgufModel = m.key.startsWith("muscriptor_gguf_");
+    const missingGgufBinary =
+      isGgufModel && m.ready && ggufStatus !== null && !ggufStatus.binary_found;
 
     return (
       <div
@@ -494,6 +497,10 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
             ) : missingRuntime ? (
               <Badge tone="warning" className="shrink-0">
                 {t("models.missingPkg")}
+              </Badge>
+            ) : missingGgufBinary ? (
+              <Badge tone="warning" dot className="shrink-0">
+                {t("models.ggufNeedBin")}
               </Badge>
             ) : m.ready ? (
               <Badge tone="success" dot className="shrink-0">
@@ -568,6 +575,12 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
           {missingRuntime && !activeTask && (
             <div className="rounded-[7px] border border-status-warning/40 bg-status-warning/10 px-2.5 py-2 text-[11px] text-status-warning leading-relaxed">
               {t("models.missingRuntimeHint")}
+            </div>
+          )}
+
+          {missingGgufBinary && !activeTask && (
+            <div className="rounded-[7px] border border-status-warning/40 bg-status-warning/10 px-2.5 py-2 text-[11px] text-status-warning leading-relaxed">
+              {t("models.ggufCardBinHint")}
             </div>
           )}
 
@@ -721,8 +734,12 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[13px] font-semibold text-ink-primary truncate">
-                        {titleText}
+                      <span className="inline-flex items-center gap-1.5 min-w-0 text-[13px] font-semibold text-ink-primary">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: preset.dotColor }}
+                        />
+                        <span className="truncate">{titleText}</span>
                       </span>
                       <Badge
                         tone={ev.allReady ? "success" : "warning"}

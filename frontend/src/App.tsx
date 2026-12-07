@@ -512,7 +512,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     const sid = selectedSong?.id;
     if (!sid) return;
-    if (selectedSong.rendered_url) {
+    const needBothReset = Boolean(
+      selectedSong.hand_render_mode && selectedSong.hand_render_mode !== "both"
+    );
+    if (selectedSong.rendered_url && !needBothReset) {
       autoRenderAttemptedRef.current.delete(sid);
       return;
     }
@@ -520,12 +523,7 @@ export const App: React.FC = () => {
     if (autoRenderAttemptedRef.current.has(sid)) return;
     autoRenderAttemptedRef.current.add(sid);
     void omipClient
-      .renderSongMidi(
-        sid,
-        settings?.soundfont || undefined,
-        (selectedSong.hand_render_mode as "both" | "right" | "left" | undefined) ?? "both",
-        false
-      )
+      .renderSongMidi(sid, settings?.soundfont || undefined, "both", false)
       .then((res) => {
         if (res.cached && res.song) {
           setSongs((prev) => prev.map((s) => (s.id === res.song!.id ? res.song! : s)));
@@ -541,6 +539,7 @@ export const App: React.FC = () => {
     selectedSong?.id,
     selectedSong?.has_midi,
     selectedSong?.rendered_url,
+    selectedSong?.hand_render_mode,
     renderingSelectedMidi,
     settings?.soundfont,
   ]);

@@ -772,6 +772,21 @@ export const zhCN = {
   "roll.repairMarkRolledBackToast": "已撤回 {start}s–{end}s 重扒（误点按 Ctrl+Z 可恢复）",
   "roll.repairMarkDoneToast": "已完成 {start}s–{end}s 重扒，点击顶部淡黄条可撤回",
   "score.autoFollow": "自动跟随",
+  "roll.zoomSliderAria": "缩放钢琴卷帘大小",
+  "roll.zoomSliderTip": "左右拖动滑轨缩放钢琴卷帘时间轴比例",
+  "roll.colorLegendBtn": "图例",
+  "roll.colorLegendTitle": "卷帘音符与雷达颜色含义",
+  "roll.legendNormalNoteTitle": "正常识别音符（按轨色 / 默认蓝）",
+  "roll.legendNormalNoteDesc": "模型与声学特征均确认的高可信音符，单轨钢琴默认显示为蓝色",
+  "roll.legendYellowNoteTitle": "黄色音符 / 黄色边框（存疑或重扒）",
+  "roll.legendYellowNoteDesc": "仅有部分模型识别或弱共识的存疑音符（黄框），或局部重扒后新增音符（亮黄填充）",
+  "roll.legendRepairedNoteTitle": "亮黄色音符（局部重扒新增/替换）",
+  "roll.legendRedDashedTitle": "红色虚线框（疑似漏音区域）",
+  "roll.legendRedDashedDesc": "原曲频谱在此音高存在明显能量但暂无音符；若试听确有漏弹，可框选并用「纠错/重扒」补齐",
+  "roll.legendRedNoteTitle": "红色边框音符（高危疑似错音 / 鬼音）",
+  "roll.legendRedNoteDesc": "原曲对应频谱能量极弱且共识低，疑似杂音误触发或泛音鬼音，试听确认后可直接右键删除",
+  "models.ggufNeedBin": "权重已下 · 缺运行程序",
+  "models.ggufCardBinHint": "GGUF 权重已下载，但本机尚未部署 omip-muscriptor-gguf.exe（见页底状态卡；N 卡请直接改用 PyTorch 版 MuScriptor Large/Medium）。",
 } as const;
 
 export type MessageKey = keyof typeof zhCN;

@@ -25,6 +25,7 @@ import {
   Sparkles,
   Wand2,
   X,
+  HelpCircle,
 } from "lucide-react";
 import { Select } from "./ui";
 import type {
@@ -334,9 +335,18 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
   const [hoveredNote, setHoveredNote] = useState<{
     note: MidiNote;
     suspect?: SuspectNoteItem;
+    isRepaired?: boolean;
+    trackColor?: string;
+    trackName?: string;
     x: number;
     y: number;
   } | null>(null);
+  const [hoveredMissed, setHoveredMissed] = useState<{
+    region: NonNullable<PitchRadarResponse["missed_regions"]>[number];
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showColorLegend, setShowColorLegend] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
   const scrubbingRef = useRef(false);
   const pendingRadarClickRef = useRef<{
@@ -936,7 +946,8 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
           const suspect = showRadar ? suspectMap.get(entry.key) : undefined;
 
           const velRatio = Math.min(1, Math.max(0.25, entry.note.velocity / 127));
-          const trackColor = project?.tracks[entry.trackIdx]?.color;
+          const trackColorRaw = project?.tracks[entry.trackIdx]?.color;
+          const trackColor = trackColorRaw && trackColorRaw !== "#8e8e98" ? trackColorRaw : undefined;
           const noteColor = isSelected
             ? priColor
             : isRepairedHighlight
@@ -1284,7 +1295,8 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
             const ratio = Math.max(0.05, Math.min(1, vel / 127));
             const topY = Math.max(4, height - ratio * (height - 10) - 3);
             const isSel = selectedKeys?.has(entry.key);
-            const trackColor = project?.tracks[entry.trackIdx]?.color || "#5b9dff";
+            const tcRaw = project?.tracks[entry.trackIdx]?.color;
+            const trackColor = tcRaw && tcRaw !== "#8e8e98" ? tcRaw : "#5b9dff";
             const col = isSel ? primaryColor : trackColor;
             ctx.strokeStyle = col;
             ctx.globalAlpha = isSel || toolMode === "edit" ? 0.92 : 0.72;
@@ -1493,6 +1505,21 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     return null;
   };
 
+  const hitTestMissedAt = (x: number, timeSec: number, pitch: number, plotW: number, keyColW: number) => {
+    if (!showRadar || !radar?.missed_regions?.length || viewDuration <= 0) return null;
+    for (let i = radar.missed_regions.length - 1; i >= 0; i--) {
+      const mr = radar.missed_regions[i];
+      if (mr.pitch !== pitch) continue;
+      const x1 = keyColW + ((mr.start - viewStart) / viewDuration) * plotW;
+      const x2 = keyColW + ((mr.end - viewStart) / viewDuration) * plotW;
+      const hitW = Math.max(6, x2 - x1);
+      if ((x >= x1 - 3 && x <= x1 + hitW + 3) || (timeSec >= mr.start - 0.04 && timeSec <= mr.end + 0.04)) {
+        return mr;
+      }
+    }
+    return null;
+  };
+
   const seekAtClientX = (clientX: number, containerEl: HTMLDivElement | null) => {
     const rect = containerEl?.getBoundingClientRect();
     const {
@@ -1517,6 +1544,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     const coords = coordsFromClient(e.clientX, e.clientY, rollContainerRef.current);
     if (!coords || viewDuration <= 0 || coords.x < coords.keyColW) {
       setHoveredNote(null);
+      setHoveredMissed(null);
       setHoveredRepairMarkId(null);
       if (hoverEdgeCursor !== "default") setHoverEdgeCursor("default");
       return;
@@ -1525,6 +1553,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       const hitMark = hitTestRepairMarkAt(coords.x, coords.y, coords.plotW, coords.keyColW);
       setHoveredRepairMarkId(hitMark?.id ?? null);
       setHoveredNote(null);
+      setHoveredMissed(null);
       if (hoverEdgeCursor !== "default") setHoverEdgeCursor("default");
       return;
     }
@@ -1534,30 +1563,37 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       const rx1 = coords.keyColW + ((regionSelection.end - viewStart) / viewDuration) * coords.plotW;
       if (Math.abs(coords.x - rx0) <= 8 || Math.abs(coords.x - rx1) <= 8) {
         setHoveredNote(null);
+        setHoveredMissed(null);
         if (hoverEdgeCursor !== "ew-resize") setHoverEdgeCursor("ew-resize");
         return;
       }
     }
-    if (allEntries.length === 0) {
-      setHoveredNote(null);
-      if (hoverEdgeCursor !== "default") setHoverEdgeCursor("default");
-      return;
-    }
-    const hit = hitTestNoteAt(coords.x, coords.timeSec, coords.pitch, coords.plotW, coords.keyColW);
+    const hit =
+      allEntries.length > 0
+        ? hitTestNoteAt(coords.x, coords.timeSec, coords.pitch, coords.plotW, coords.keyColW)
+        : null;
     if (!hit) {
       setHoveredNote(null);
       if (hoverEdgeCursor !== "default") setHoverEdgeCursor("default");
+      const hitMissed = hitTestMissedAt(coords.x, coords.timeSec, coords.pitch, coords.plotW, coords.keyColW);
+      setHoveredMissed(hitMissed ? { region: hitMissed, x: coords.x, y: coords.y } : null);
       return;
     }
+    setHoveredMissed(null);
     if (toolMode === "edit" && (hit.nearLeftEdge || hit.nearRightEdge)) {
       if (hoverEdgeCursor !== "ew-resize") setHoverEdgeCursor("ew-resize");
     } else if (hoverEdgeCursor !== "default") {
       setHoverEdgeCursor("default");
     }
     const suspect = suspectMap.get(hit.entry.key);
+    const tcRaw = project?.tracks[hit.entry.trackIdx]?.color;
+    const tc = tcRaw && tcRaw !== "#8e8e98" ? tcRaw : "#5b9dff";
     setHoveredNote({
       note: hit.entry.note,
       suspect,
+      isRepaired: highlightedRepairedKeys.has(hit.entry.key),
+      trackColor: tc,
+      trackName: project?.tracks[hit.entry.trackIdx]?.name,
       x: coords.x,
       y: coords.y,
     });
@@ -2446,6 +2482,21 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     viewDuration > 0 ? Math.min(maxZoom, Math.max(1, effectiveDuration / viewDuration)) : 1;
   const isZoomed = viewDuration < effectiveDuration - 0.15;
 
+  const handleZoomSlider = (z: number) => {
+    const clampedZoom = Math.min(maxZoom, Math.max(1, z));
+    const nextDur = clampedZoom <= 1.01 ? effectiveDuration : Math.max(4, effectiveDuration / clampedZoom);
+    const anchor =
+      currentTime >= viewStart && currentTime <= viewStart + viewDuration
+        ? currentTime
+        : viewStart + viewDuration / 2;
+    const anchorRatio = viewDuration > 0 ? (anchor - viewStart) / viewDuration : 0.5;
+    const nextStart = Math.min(
+      Math.max(0, effectiveDuration - nextDur),
+      Math.max(0, anchor - anchorRatio * nextDur)
+    );
+    onChangeView(nextStart, nextDur);
+  };
+
   const hotspotTotal = radar?.summary?.total_hotspots ?? 0;
   const isMuscriptorEngine = Boolean(engine && engine.toLowerCase().startsWith("muscriptor"));
   const hasValidABLoop = Boolean(
@@ -2647,6 +2698,22 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
               )}
             </button>
           )}
+          <div
+            className="relative shrink-0"
+            onMouseEnter={() => setShowColorLegend(true)}
+            onMouseLeave={() => setShowColorLegend(false)}
+          >
+            <button
+              type="button"
+              onClick={() => setShowColorLegend((v) => !v)}
+              aria-expanded={showColorLegend}
+              className="h-5 px-1.5 rounded-[5px] border border-line bg-canvas text-ink-secondary hover:text-ink-primary inline-flex items-center gap-1 text-[10px] transition-colors whitespace-nowrap"
+              title={t("roll.colorLegendTitle")}
+            >
+              <HelpCircle className="w-3 h-3 shrink-0" />
+              <span className="hidden lg:inline">{t("roll.colorLegendBtn")}</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -2670,6 +2737,18 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
           <span className="font-mono text-[10px] tabular-nums text-ink-secondary w-8 text-right shrink-0">
             {currentZoom.toFixed(1)}x
           </span>
+          <input
+            type="range"
+            min={1}
+            max={maxZoom}
+            step={0.1}
+            value={currentZoom}
+            onChange={(e) => handleZoomSlider(Number(e.target.value))}
+            disabled={maxZoom <= 1.05}
+            className="w-16 xl:w-24 accent-primary cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            aria-label={t("roll.zoomSliderAria")}
+            title={t("roll.zoomSliderTip")}
+          />
           <button
             type="button"
             onClick={() => zoom(0.7)}
@@ -2910,6 +2989,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
         onMouseMove={handleMouseMove}
         onMouseLeave={() => {
           setHoveredNote(null);
+          setHoveredMissed(null);
           setHoveredRepairMarkId(null);
           if (hoverEdgeCursor !== "default") setHoverEdgeCursor("default");
         }}
@@ -3275,10 +3355,10 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
         )}
         {hoveredNote && (
           <div
-            className="pointer-events-none absolute z-10 rounded-[6px] border border-line bg-surface px-2.5 py-1.5 text-[11px] font-mono tabular-nums text-ink-primary shadow-panel max-w-[260px]"
+            className="pointer-events-none absolute z-20 rounded-[7px] border border-line-strong bg-surface/95 px-2.5 py-1.5 text-[11px] font-mono tabular-nums text-ink-primary shadow-panel max-w-[280px] space-y-0.5"
             style={{
-              left: Math.min(hoveredNote.x + 12, (rollContainerRef.current?.clientWidth ?? 400) - 220),
-              top: Math.max(8, hoveredNote.y - 54),
+              left: Math.min(hoveredNote.x + 12, (rollContainerRef.current?.clientWidth ?? 400) - 270),
+              top: Math.max(8, hoveredNote.y - 68),
             }}
           >
             <div className="text-audio-midi font-semibold flex items-center gap-1.5">
@@ -3297,18 +3377,121 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
             <div className="text-ink-secondary">
               {hoveredNote.note.start.toFixed(3)}s – {hoveredNote.note.end.toFixed(3)}s
             </div>
-            {hoveredNote.suspect && (
+            {hoveredNote.suspect ? (
               <div
                 className={[
-                  "mt-0.5 font-sans text-[10px]",
+                  "mt-0.5 font-sans text-[10px] flex items-start gap-1.5",
                   hoveredNote.suspect.severity === "high"
                     ? "text-status-error"
                     : "text-status-warning",
                 ].join(" ")}
               >
-                ⚠ {hoveredNote.suspect.reason}
+                <span
+                  className="mt-1 h-2 w-2 rounded-[2px] border shrink-0"
+                  style={{
+                    borderColor:
+                      hoveredNote.suspect.severity === "high"
+                        ? "var(--color-status-error)"
+                        : "var(--color-status-warning)",
+                  }}
+                />
+                <span>
+                  <strong>
+                    {hoveredNote.suspect.severity === "high"
+                      ? t("roll.legendRedNoteTitle")
+                      : t("roll.legendYellowNoteTitle")}
+                  </strong>
+                  {" · "}
+                  {hoveredNote.suspect.reason}
+                </span>
+              </div>
+            ) : hoveredNote.isRepaired ? (
+              <div className="mt-0.5 font-sans text-[10px] text-[#facc15] flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-[2px] bg-[#facc15] shrink-0" />
+                <span>{t("roll.legendRepairedNoteTitle")}</span>
+              </div>
+            ) : (
+              <div className="mt-0.5 font-sans text-[10px] text-ink-secondary flex items-center gap-1.5">
+                <span
+                  className="h-2 w-2 rounded-[2px] shrink-0"
+                  style={{ backgroundColor: hoveredNote.trackColor || "#5b9dff" }}
+                />
+                <span>
+                  {hoveredNote.trackName && isMultiTrack
+                    ? `${t("roll.legendNormalNoteTitle")} (${hoveredNote.trackName})`
+                    : t("roll.legendNormalNoteTitle")}
+                </span>
               </div>
             )}
+          </div>
+        )}
+        {hoveredMissed && !hoveredNote && (
+          <div
+            className="pointer-events-none absolute z-20 rounded-[7px] border border-status-error/65 bg-surface/95 px-2.5 py-1.5 text-[11px] text-ink-primary shadow-panel max-w-[290px] space-y-0.5"
+            style={{
+              left: Math.min(hoveredMissed.x + 12, (rollContainerRef.current?.clientWidth ?? 400) - 280),
+              top: Math.max(8, hoveredMissed.y - 68),
+            }}
+          >
+            <div className="font-semibold text-status-error flex items-center gap-1.5">
+              <span className="h-2.5 w-3.5 rounded-[2px] border border-dashed border-status-error bg-status-error/20 shrink-0" />
+              <span>{t("roll.legendRedDashedTitle")}</span>
+              <span className="font-mono">{pitchName(hoveredMissed.region.pitch)}</span>
+            </div>
+            <div className="font-mono text-[10px] text-ink-secondary tabular-nums">
+              {hoveredMissed.region.start.toFixed(2)}s – {hoveredMissed.region.end.toFixed(2)}s
+            </div>
+            <div className="text-[10px] text-ink-secondary leading-snug">
+              {hoveredMissed.region.reason || t("roll.legendRedDashedDesc")}
+            </div>
+          </div>
+        )}
+        {showColorLegend && (
+          <div
+            onMouseEnter={() => setShowColorLegend(true)}
+            onMouseLeave={() => setShowColorLegend(false)}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-7 right-3 z-30 w-[300px] rounded-[9px] border border-line-strong bg-elevated/95 px-3 py-2.5 shadow-dropdown text-[11px] space-y-1.5"
+          >
+            <div className="flex items-center justify-between font-semibold text-ink-primary">
+              <span>{t("roll.colorLegendTitle")}</span>
+              <button
+                type="button"
+                onClick={() => setShowColorLegend(false)}
+                className="text-ink-disabled hover:text-ink-primary"
+                aria-label={t("common.close")}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="mt-1 h-2.5 w-3.5 rounded-[2px] bg-audio-midi shrink-0" />
+              <div className="min-w-0 leading-snug">
+                <div className="font-medium text-ink-primary">{t("roll.legendNormalNoteTitle")}</div>
+                <div className="text-[10px] text-ink-secondary">{t("roll.legendNormalNoteDesc")}</div>
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="mt-1 h-2.5 w-3.5 rounded-[2px] bg-[#f5c451] border border-status-warning shrink-0" />
+              <div className="min-w-0 leading-snug">
+                <div className="font-medium text-status-warning">{t("roll.legendYellowNoteTitle")}</div>
+                <div className="text-[10px] text-ink-secondary">{t("roll.legendYellowNoteDesc")}</div>
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="mt-1 h-2.5 w-3.5 rounded-[2px] bg-status-error/25 border border-dashed border-status-error shrink-0" />
+              <div className="min-w-0 leading-snug">
+                <div className="font-medium text-status-error">{t("roll.legendRedDashedTitle")}</div>
+                <div className="text-[10px] text-ink-secondary">{t("roll.legendRedDashedDesc")}</div>
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <span className="mt-1 h-2.5 w-3.5 rounded-[2px] bg-audio-midi/40 border-[1.5px] border-status-error shrink-0" />
+              <div className="min-w-0 leading-snug">
+                <div className="font-medium text-status-error">{t("roll.legendRedNoteTitle")}</div>
+                <div className="text-[10px] text-ink-secondary">{t("roll.legendRedNoteDesc")}</div>
+              </div>
+            </div>
           </div>
         )}
       </div>

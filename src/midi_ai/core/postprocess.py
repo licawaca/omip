@@ -224,7 +224,7 @@ def process_track(
         program=track.program,
         is_drum=track.is_drum,
         source=track.source,
-        color=track.color,
+        color=(track.color if track.color and track.color != "#8e8e98" else "#5b9dff"),
     )
 
 

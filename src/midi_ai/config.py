@@ -24,7 +24,7 @@ from typing import Any
 
 APP_NAME = "omip"
 APP_EN_NAME = "omip"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 # ---------------------------------------------------------------------------
 # 路径解析

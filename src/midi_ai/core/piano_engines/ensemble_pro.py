@@ -26,7 +26,13 @@ from ...exceptions import ModelLoadError, TaskCancelled, TranscriptionError
 from ...logging_setup import get_logger
 from ..audio import decode_float
 from ..gpu import empty_cache
-from ..midi_project import MidiControlChange, MidiNote, MidiProject, MidiTrack
+from ..midi_project import (
+    MidiControlChange,
+    MidiNote,
+    MidiProject,
+    MidiTrack,
+    assign_track_colors,
+)
 
 log = get_logger("ensemble_pro")
 
@@ -496,7 +502,10 @@ def fuse_piano_projects(
 ) -> MidiProject:
     """极精共识融合纯函数入口（支持 Pro v2 三模型与 Ultra 四模型含 MuScriptor 防糊隔离）。"""
     if not model_projects:
-        return MidiProject(tracks=[MidiTrack(name="Acoustic Grand Piano", source=source_name)], name=project_name)
+        return MidiProject(
+            tracks=[MidiTrack(name="Acoustic Grand Piano", source=source_name, color="#5b9dff")],
+            name=project_name,
+        )
 
     notes_by_model: dict[str, list[MidiNote]] = {}
     ccs_by_model: dict[str, list[MidiControlChange]] = {}
@@ -638,6 +647,7 @@ def fuse_piano_projects(
 
     # 3) 对单模型候选：最低力度 + 八度/高次泛音鬼影抑制 + 基频相对能量 + 起音跃升 + 基频硬门槛 SNR
     is_three_model = len(model_projects) >= 3
+    is_four_model = len(model_projects) >= 4
     if aria_led is None:
         others = sorted(total_by_model[k] for k in total_by_model if k != "aria_amt")
         aria_n = total_by_model.get("aria_amt", 0)
@@ -649,12 +659,59 @@ def fuse_piano_projects(
         )
         if aria_led:
             log.info("Ensemble Pro 检测到非钢琴独奏素材（Aria %d 音符 vs 其他模型中位 %d），启用 Aria 主导融合", aria_n, others[len(others) // 2])
+
+    # 四模型 Ultra 下，对仅 2/4 平票且非「transkun+bytedance_hr 双物理起音」的弱组合做声学复核与高阶八度鬼影过滤
+    if is_four_model and spec is not None and freqs is not None and e_rel is not None:
+        confirmed_ge3: dict[int, list[float]] = {
+            p: [n.start for n in multi_notes if n.pitch == p and n.votes >= 3]
+            for p in {n.pitch for n in multi_notes if n.votes >= 3}
+        }
+        filtered_multi: list[MidiNote] = []
+        for fn in multi_notes:
+            if fn.votes > 2:
+                filtered_multi.append(fn)
+                continue
+            # 重建所属簇中是否有 transkun + bytedance_hr 双核心共识（若无则进行严格声学复核）
+            has_core_pair = False
+            p_map_fn = by_pitch.get(fn.pitch, {})
+            if "transkun" in p_map_fn and "bytedance_hr" in p_map_fn:
+                eff_t = _onset_tolerance(fn.pitch, match_tol_sec)
+                tk_near = any(abs(n.start - fn.start) <= eff_t for n in p_map_fn["transkun"])
+                bd_near = any(abs(n.start - fn.start) <= eff_t for n in p_map_fn["bytedance_hr"])
+                has_core_pair = tk_near and bd_near
+            if has_core_pair:
+                filtered_multi.append(fn)
+                continue
+            # 过滤位于 >=3 票确认基音上方 +12 半音且偏弱的八度泛音鬼影
+            sub3 = confirmed_ge3.get(fn.pitch - 12, [])
+            if fn.velocity < 55 and any(abs(fn.start - fo) < 0.020 for fo in sub3):
+                continue
+            n_t_rel = e_rel.shape[1]
+            rel_2 = 1.0
+            if 21 <= fn.pitch <= 108 and n_t_rel > 0:
+                f0 = max(0, min(n_t_rel - 1, int(math.floor((fn.start - 0.02) * sample_rate / hop_len))))
+                f1 = max(f0 + 1, min(n_t_rel, int(math.ceil((min(fn.end, fn.start + 0.14) + 0.02) * sample_rate / hop_len))))
+                rel_2 = float(np.max(e_rel[fn.pitch - 21, f0:f1]))
+            snr_2 = _local_harmonic_snr_db(
+                spec, freqs, fn.pitch, fn.start, fn.end,
+                sample_rate=sample_rate, hop_length=hop_len,
+            )
+            if rel_2 >= 0.14 and snr_2 >= 4.0:
+                filtered_multi.append(fn)
+        multi_notes = filtered_multi
+        confirmed_by_pitch = {}
+        for fn in multi_notes:
+            confirmed_by_pitch.setdefault(fn.pitch, []).append(fn.start)
+
     min_single_dur = 0.022
     kept_singles: list[MidiNote] = []
     for mk, cand in single_candidates:
         if cand.duration < min_single_dur:
             continue
-        if is_three_model:
+        if is_four_model:
+            if cand.velocity < 34:
+                continue
+        elif is_three_model:
             min_vel = 28 if mk == "aria_amt" else 20
             if cand.velocity < min_vel:
                 continue
@@ -720,14 +777,30 @@ def fuse_piano_projects(
                 for ct in confirmed_by_pitch.get(cand.pitch, [])
             )
             prior = _PRIOR_RELIABILITY.get(mk, 0.7)
+            if is_four_model and mk in _NO_PHYSICAL_DUR_MODELS:
+                prior = min(prior, 0.78)
             eff_thresh = (
                 weak_snr_threshold_db
                 - (prior - 0.75) * 6.0
+                + (3.5 if is_four_model else 0.0)
                 + (4.0 if is_outlier else 0.0)
                 + (6.0 if (cand.pitch >= 84 and mk in high_outlier_engines and not is_outlier) else 0.0)
                 + (3.0 if (is_three_model and mk == "aria_amt") else 0.0)
             )
-            if is_three_model:
+            if is_four_model:
+                if aria_led and mk == "aria_amt":
+                    ok = snr_db >= max(4.0, eff_thresh - 4.5) and rel_e >= 0.14
+                elif near_same_confirmed:
+                    ok = jump_ratio >= 2.15 and rel_e >= 0.25 and snr_db >= eff_thresh + 4.0
+                else:
+                    crisp_attack = jump_ratio >= 1.65 and rel_e >= 0.22 and snr_db >= eff_thresh
+                    strong_legato = (
+                        rel_e >= 0.55
+                        and snr_db >= eff_thresh + 7.0
+                        and cand.velocity >= 52
+                    )
+                    ok = crisp_attack or strong_legato
+            elif is_three_model:
                 if aria_led and mk == "aria_amt":
                     ok = snr_db >= max(2.0, eff_thresh - 6.0) and rel_e >= 0.08
                 elif near_same_confirmed:
@@ -822,9 +895,12 @@ def fuse_piano_projects(
         control_changes=fused_ccs,
         program=0,
         source=source_name,
+        color="#5b9dff",
     )
     track.sort()
-    return MidiProject(tracks=[track], name=project_name)
+    proj = MidiProject(tracks=[track], name=project_name)
+    assign_track_colors(proj.tracks)
+    return proj
 
 
 def select_ultra_muscriptor_member() -> str | None:

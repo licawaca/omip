@@ -19,7 +19,7 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 [![Release](https://img.shields.io/github/v/release/licawaca/omip?style=flat-square&label=Release&color=blue)](https://github.com/licawaca/omip/releases/latest)
 [![License](https://img.shields.io/badge/License-Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[インストーラーをダウンロード (v1.1.0)](https://github.com/licawaca/omip/releases/download/v1.1.0/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.0 新機能](#v110-の新機能と主な変更点) · [インストール](#インストール) · [モデル一覧](#モデル一覧) · [よくある質問](#よくある質問) · [開発者向け](#開発者向け) · [ライセンス](#ライセンス)
+[インストーラーをダウンロード (v1.1.1)](https://github.com/licawaca/omip/releases/download/v1.1.1/omip_Setup.exe) · [Releases](https://github.com/licawaca/omip/releases/latest) · [v1.1.1 の更新内容](#v111-の更新内容) · [インストール](#インストール) · [モデル一覧](#モデル一覧) · [よくある質問](#よくある質問) · [開発者向け](#開発者向け) · [ライセンス](#ライセンス)
 
 </div>
 
@@ -32,7 +32,23 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 
 ---
 
-## v1.1.0 の新機能と主な変更点
+## v1.1.1 の更新内容
+
+- **ピアノロールのズームスライダーと配色凡例**：
+  - ツールバーに**横方向ズームスライダー**を追加。再生ヘッド（または表示中心）を基準に 1x〜最大倍率まで無段階で拡大でき、従来の Ctrl+ホイール拡大も併用できます。
+  - **「凡例」ボタン**（ホバー／クリックで展開）を追加し、青色の確定音符、黄枠の低信頼音符、明るい黄色の部分再採譜で追加された音符、赤い破線の漏れ候補、赤枠のゴースト候補を一度に説明。ホバー時には音高・時間範囲・トラック名とトラック色も表示します。
+- **トラック色の統一と旧プロジェクトの正規化**：既定のトラック色をグレー `#8e8e98` からブランドブルー `#5b9dff` に変更。旧プロジェクトやセッション読み込み時は過去のグレー指定を無視し、ロール全体が灰色に沈む問題を解消しました。
+- **両手レンダーモードのリセット修正**：再レンダリング・部分再採譜・セッション復元時に `both` へ強制復帰。右手／左手のみで描画した状態が残り、新しい音符が片手しか鳴らない／欠落する問題を修正しました。
+- **AI 音響診断 schema v5（伴奏入りを純ピアノと誤判定しない）**：
+  - 代表区間を 3 × 8 秒から **5 × 5 秒（15% / 35% / 55% / 72% / 88%）** に変更し、前奏・後奏の短い独奏が中盤の伴奏を隠すのを防止。
+  - **deep_sub_ratio（<80 Hz）**、**floor_ratio（P15/P90）**、**spectral_flatness_p90** を追加。「クリーンなピアノ独奏」は打鍵感・低域・残響・スペクトル平坦度がすべて条件を満たす場合のみとし、ベースやストリングスが入るピアノ曲は自動的に 2 段階分離へ回します。
+- **Ensemble Ultra 4 モデルのゴースト二次除去**：2/4 の同票で `transkun` + `bytedance_hr` の物理オンセット対を持たない弱い組み合わせに、相対エネルギーと局所ハーモニック SNR の再検査を実施。3 票以上で確定した基音の 1 オクターブ上の弱い倍音ゴーストも除去します。
+- **GGUF モデルカードの状態細分化**：GGUF の重みだけ取得済みで `omip-muscriptor-gguf.exe` が無い場合、「重み取得済み・実行ファイル無し」の警告バッジとインライン案内を表示（NVIDIA は PyTorch 版 MuScriptor Large / Medium をそのまま利用できます）。
+- **プリセット選択メニューの整理**：6 つのワークフロープリセットにモデル凡例と同じカラードットを採用し、依存が揃っていない場合のみ `n/m` を表示します。
+
+回帰テストとして、`hand_render_mode="right"` が残るセッション復元、旧 `#8e8e98` トラック色、4 モデルでの弱い単票ゴースト、伴奏入りが `solo_piano` にならないことを検証。`tools/check_i18n.py` は 5 言語 × 750 キーのプレースホルダー完全一致を報告します。
+
+## v1.1.0 の主な機能ハイライト
 
 - **5 言語フルスタック対応（簡体字中国語 / English / 繁体字中国語 / 日本語 / Русский）**：
   - Web ワークベンチ UI（5 言語 × 735 キー）、Windows インストーラー（OS 言語の自動選択・手動切替対応）、`setup.ps1` セットアップ出力、および Tauri トレイ/システムダイアログまで全領域をローカライズ。
@@ -54,7 +70,7 @@ Windows デスクトップ向け 音声→MIDI 変換・音源分離・ピアノ
 
 ## インストール
 
-1. [Releases](https://github.com/licawaca/omip/releases/latest) から **`omip_Setup.exe`**（v1.1.0、約 32.1 MB）をダウンロードします。
+1. [Releases](https://github.com/licawaca/omip/releases/latest) から **`omip_Setup.exe`**（v1.1.1、約 32.1 MB）をダウンロードします。
 2. インストーラーを起動し、言語（简体中文 / English / 繁體中文 / 日本語 / Русский）を選択します（標準パス `%LOCALAPPDATA%\Programs\omip`、管理者権限不要・上書き更新対応）。
 
 | ハードウェア / OS 条件 | 自動選択プロファイル | 備考 |

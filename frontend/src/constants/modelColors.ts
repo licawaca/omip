@@ -242,7 +242,7 @@ const READINESS_TAGS: Record<
   "pendingBuild" | "missing" | "missingPrereq" | "needMembers" | "need4th" | "needToken" | "needRuntime",
   Record<LocaleCode, string>
 > = {
-  pendingBuild: { "zh-CN": "待编译/下载", en: "Needs Binary", "zh-TW": "待編譯/下載", ja: "実行ファイル未", ru: "Нет бинарника" },
+  pendingBuild: { "zh-CN": "缺运行程序", en: "Needs Binary", "zh-TW": "缺執行程式", ja: "実行ファイル未", ru: "Нет бинарника" },
   missing: { "zh-CN": "未下载", en: "Not Installed", "zh-TW": "未下載", ja: "未取得", ru: "Не скачано" },
   missingPrereq: { "zh-CN": "缺前置权重", en: "Missing Req.", "zh-TW": "缺前置權重", ja: "前提モデル不足", ru: "Нет баз. весов" },
   needMembers: { "zh-CN": "待补成员", en: "Need Members", "zh-TW": "待補成員", ja: "メンバー不足", ru: "Нет моделей" },
@@ -263,21 +263,6 @@ export function getModelReadinessInfo(
   const tag = (k: keyof typeof READINESS_TAGS) => READINESS_TAGS[k][locale] ?? READINESS_TAGS[k]["zh-CN"];
 
   if (kind === "trans" && key === "muscriptor_gguf") {
-    if (ggufStatus && !ggufStatus.binary_found) {
-      return {
-        ready: false,
-        statusTag: tag("pendingBuild"),
-        focusModelKey: "muscriptor_gguf_medium",
-        actionMessage:
-          locale === "en"
-            ? "omip-muscriptor-gguf.exe not found. Check Vulkan setup in Models."
-            : locale === "ja"
-              ? "omip-muscriptor-gguf.exe が未配置です。モデル管理でVulkan環境を確認してください。"
-              : locale === "ru"
-                ? "Не найден omip-muscriptor-gguf.exe. Проверьте раздел Vulkan в «Моделях»."
-                : "未检测到原生引擎 omip-muscriptor-gguf.exe。请先在「模型中心」查看 Vulkan 原生部署或运行编译脚本。",
-      };
-    }
     const anyReady =
       ggufStatus?.any_weight_ready ||
       Boolean(
@@ -289,6 +274,33 @@ export function getModelReadinessInfo(
             m.ready
         )
       );
+    if (ggufStatus && !ggufStatus.binary_found) {
+      const actionMsg = anyReady
+        ? locale === "en"
+          ? "GGUF weights are downloaded, but omip-muscriptor-gguf.exe is missing. Switch to PyTorch MuScriptor Large/Medium on NVIDIA GPUs or compile the Vulkan binary."
+          : locale === "zh-TW"
+            ? "GGUF 權重檔已下載完成，但缺少執行程式 omip-muscriptor-gguf.exe（N 卡可直接改用 PyTorch 版 MuScriptor Large / Medium 免編譯運行）。"
+            : locale === "ja"
+              ? "GGUF重みは取得済みですが、omip-muscriptor-gguf.exe が未配置です（NVIDIA GPUは PyTorch 版 MuScriptor をそのまま利用できます）。"
+              : locale === "ru"
+                ? "Веса GGUF скачаны, но не хватает omip-muscriptor-gguf.exe (для NVIDIA используйте PyTorch-версию MuScriptor без сборки)."
+                : "GGUF 权重已下载，但缺少原生执行程序 omip-muscriptor-gguf.exe（N 卡可直接改用 PyTorch 版 MuScriptor Large / Medium 免编译运行）。"
+        : locale === "en"
+          ? "omip-muscriptor-gguf.exe not found. Check Vulkan setup in Models."
+          : locale === "zh-TW"
+            ? "未偵測到原生執行程式 omip-muscriptor-gguf.exe。請先在「模型中心」查看 Vulkan 原生部署或執行編譯腳本。"
+            : locale === "ja"
+              ? "omip-muscriptor-gguf.exe が未配置です。モデル管理でVulkan環境を確認してください。"
+              : locale === "ru"
+                ? "Не найден omip-muscriptor-gguf.exe. Проверьте раздел Vulkan в «Моделях»."
+                : "未检测到原生执行程序 omip-muscriptor-gguf.exe。请先在「模型中心」查看 Vulkan 原生部署或运行编译脚本。";
+      return {
+        ready: false,
+        statusTag: tag("pendingBuild"),
+        focusModelKey: "muscriptor_gguf_medium",
+        actionMessage: actionMsg,
+      };
+    }
     if (!anyReady) {
       const mKey = "muscriptor_gguf_medium";
       return {

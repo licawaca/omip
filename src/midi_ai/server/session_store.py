@@ -41,9 +41,11 @@ def save_project_meta(proj: MidiProject | None, midi_path: pathlib.Path | None) 
     track_sources: list[str] = []
     has_non_default = False
     for tr in proj.tracks:
-        track_colors.append(str(getattr(tr, "color", "") or ""))
+        cur_color = str(getattr(tr, "color", "") or "")
+        norm_color = "#5b9dff" if (not cur_color or cur_color == "#8e8e98") else cur_color
+        track_colors.append(norm_color)
         track_sources.append(str(getattr(tr, "source", "") or ""))
-        if tr.color and tr.color != "#8e8e98":
+        if norm_color != "#5b9dff":
             has_non_default = True
         row: list[list[Any]] = []
         for n in tr.notes:
@@ -129,7 +131,12 @@ def load_project_with_meta(midi_path: pathlib.Path) -> MidiProject:
             track_colors = data.get("track_colors") or []
             track_sources = data.get("track_sources") or []
             for idx, (tr, row) in enumerate(zip(proj.tracks, tracks_meta)):
-                if idx < len(track_colors) and isinstance(track_colors[idx], str) and track_colors[idx]:
+                if (
+                    idx < len(track_colors)
+                    and isinstance(track_colors[idx], str)
+                    and track_colors[idx]
+                    and track_colors[idx] != "#8e8e98"
+                ):
                     tr.color = track_colors[idx]
                 if idx < len(track_sources) and isinstance(track_sources[idx], str) and track_sources[idx]:
                     tr.source = track_sources[idx]
@@ -384,9 +391,7 @@ def restore_session(state: "ServerState", path: pathlib.Path) -> int:
         else:
             has_edits = False
 
-        hand_render_mode = str(item.get("hand_render_mode") or "both")
-        if hand_render_mode not in ("both", "right", "left"):
-            hand_render_mode = "both"
+        hand_render_mode = "both"
 
         rendered_wav_by_mode: dict[str, pathlib.Path] = {}
         rendered_media_by_mode: dict[str, str] = {}
@@ -402,14 +407,15 @@ def restore_session(state: "ServerState", path: pathlib.Path) -> int:
                     rendered_media_by_mode[mk] = state.register_media(mp)
 
         rendered_mid = ""
-        if wav_p is not None and wav_p.is_file():
+        saved_hand_mode = str(item.get("hand_render_mode") or "both").strip().lower()
+        if saved_hand_mode == "both" and wav_p is not None and wav_p.is_file():
             rendered_mid = state.register_media(wav_p)
-            if hand_render_mode not in rendered_wav_by_mode:
-                rendered_wav_by_mode[hand_render_mode] = wav_p
-                rendered_media_by_mode[hand_render_mode] = rendered_mid
-        elif hand_render_mode in rendered_wav_by_mode:
-            wav_p = rendered_wav_by_mode[hand_render_mode]
-            rendered_mid = rendered_media_by_mode[hand_render_mode]
+            if "both" not in rendered_wav_by_mode:
+                rendered_wav_by_mode["both"] = wav_p
+                rendered_media_by_mode["both"] = rendered_mid
+        elif "both" in rendered_wav_by_mode:
+            wav_p = rendered_wav_by_mode["both"]
+            rendered_mid = rendered_media_by_mode["both"]
         else:
             wav_p = None
 

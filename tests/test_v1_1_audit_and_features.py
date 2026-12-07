@@ -67,8 +67,8 @@ def _wait_task(runner: TaskRunner, tid: str, timeout: float = 20.0) -> TaskState
 
 
 def test_version_sync() -> None:
-    assert app_config.APP_VERSION == "1.1.0"
-    assert PKG_VERSION == "1.1.0"
+    assert app_config.APP_VERSION == "1.1.1"
+    assert PKG_VERSION == "1.1.1"
 
 
 def test_ffmpeg_sha256_rejection_and_rollback() -> None:

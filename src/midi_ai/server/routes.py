@@ -220,7 +220,7 @@ class MidiTrackInput(BaseModel):
     program: int = 0
     is_drum: bool = False
     source: str = ""
-    color: str = "#8e8e98"
+    color: str = "#5b9dff"
     notes: list[MidiNoteInput] = Field(default_factory=list)
     control_changes: list[MidiCCInput] = Field(default_factory=list)
 
@@ -950,7 +950,8 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
                                 continue
                             stale_wavs = song.invalidate_hand_renders(bump_revision=True)
                             cur_rev = int(song.midi_revision)
-                            cur_mode = song.hand_render_mode if song.hand_render_mode in ("both", "right", "left") else "both"
+                            cur_mode = "both"
+                            song.hand_render_mode = cur_mode
                             song.raw_project = raw_proj
                             song.processed_project = proc_proj
                             song.edited_project = None
@@ -1407,7 +1408,8 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
                         pass
                 stale_wavs = song.invalidate_hand_renders(bump_revision=True)
                 cur_rev = int(song.midi_revision)
-                cur_mode = song.hand_render_mode if song.hand_render_mode in ("both", "right", "left") else "both"
+                cur_mode = "both"
+                song.hand_render_mode = cur_mode
                 song.raw_project = raw_proj
                 song.processed_project = proc_proj
                 song.edited_project = None
@@ -1535,7 +1537,7 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
                 program=max(0, min(127, int(tr_in.program))),
                 is_drum=bool(tr_in.is_drum),
                 source=tr_in.source or "manual_edit",
-                color=tr_in.color or "#8e8e98",
+                color=(tr_in.color if (tr_in.color and tr_in.color != "#8e8e98") else "#5b9dff"),
             )
             tr.sort()
             new_tracks.append(tr)
@@ -1765,7 +1767,7 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
                 if base is None:
                     raise RuntimeError("曲目 MIDI 不存在")
                 if not base.tracks:
-                    base.tracks.append(MidiTrack(name="Piano", source=req.engine))
+                    base.tracks.append(MidiTrack(name="Piano", source=req.engine, color="#5b9dff"))
                 t_idx = max(0, min(len(base.tracks) - 1, int(req.track_index)))
                 target_track = base.tracks[t_idx]
                 old_region_notes = [
@@ -1786,7 +1788,8 @@ def register_routes(app: FastAPI, state: ServerState) -> None:
                 save_project_meta(base, edit_mid)
                 stale_wavs = song.invalidate_hand_renders(bump_revision=True)
                 cur_rev = int(song.midi_revision)
-                cur_mode = song.hand_render_mode if song.hand_render_mode in ("both", "right", "left") else "both"
+                cur_mode = "both"
+                song.hand_render_mode = cur_mode
                 song.edited_project = base
                 song.edited_midi_path = edit_mid
                 song.has_manual_edits = True

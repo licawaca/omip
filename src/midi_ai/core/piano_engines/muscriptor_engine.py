@@ -223,7 +223,7 @@ def test_muscriptor_connectivity(
             url,
             headers={
                 "Authorization": f"Bearer {eff_repo and eff_token}",
-                "User-Agent": "omip/1.1.0",
+                "User-Agent": "omip/1.1.1",
             },
         )
         try:
@@ -1581,7 +1581,7 @@ class MuScriptorTranscriber:
         target_track = (
             base_proj.tracks[0]
             if base_proj.tracks
-            else MidiTrack(name="acoustic piano", source=cls.key)
+            else MidiTrack(name="acoustic piano", source=cls.key, color="#5b9dff")
         )
         merged_all_notes: list[MidiNote] = [
             MidiNote(start=n.start, end=n.end, pitch=n.pitch, velocity=n.velocity)
